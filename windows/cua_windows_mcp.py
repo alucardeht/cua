@@ -20,7 +20,14 @@ if _THIS_DIR not in sys.path:
 
 from win_batch import execute_batch  # noqa: E402
 from win_cache import ElementCache, ROLE_ALIASES, format_ax_diff, format_ax_lines, simplify_role  # noqa: E402
-from win_capture import capture_jpeg_and_digest, compose_collage_image, compute_coord_space  # noqa: E402
+from win_capture import (  # noqa: E402
+    capture_jpeg_and_digest,
+    capture_prepared_pil,
+    compose_collage_image,
+    compute_coord_space,
+    encode_pil_to_jpeg,
+    image_visual_digest,
+)
 from win_input import FocusStealPreventer, open_url_background  # noqa: E402
 from win_overlay import WinVirtualCursorOverlay  # noqa: E402
 from win_sendinput import is_live_win32  # noqa: E402
@@ -158,6 +165,7 @@ class CuaWindowsServer:
         self.cache = ElementCache()
         self.uia_enablement = UIAEnablementCache()
         self.focus_guard = FocusStealPreventer()
+        self._last_visual_digest: dict[int, bytes] = {}
         if overlay is not None:
             self.overlay = overlay
         elif cua_mod is None and uia_worker is None:
@@ -287,6 +295,13 @@ class CuaWindowsServer:
                         )
                     if crop_rect is None:
                         coord_space = (iw, ih)
+                        try:
+                            from io import BytesIO
+                            from PIL import Image as _PilImg
+                            with _PilImg.open(BytesIO(jpeg_bytes)) as _obs_im:
+                                self._last_visual_digest[wid] = image_visual_digest(_obs_im)
+                        except Exception:
+                            pass
                     img_info = f"image={iw}x{ih} jpeg_bytes={len(jpeg_bytes)} src={src_kind}" + (f" saved={saved_path}" if saved_path else "")
                     if want_img:
                         content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
@@ -365,20 +380,53 @@ class CuaWindowsServer:
                 (not bool(item.get("ok"))) and str(item.get("tier") or "") not in non_visual_fail_tiers
                 for item in logs
             )
+            diff_body: str | None = None
+            if observe_after and not is_tab_guard:
+                if ax_mode == "diff" or (ax_mode == "auto" and prev_entries and prev_title == title_after and not any_failed):
+                    diff_body = format_ax_diff(prev_entries, entries, win_size=(bw, bh), coord_space=coord_space)
+            ax_diff_unchanged = bool(diff_body is not None and ("(no AX changes)" in diff_body or "(no DOM changes)" in diff_body))
+            visual_mutating_kinds = {"click", "select", "key", "scroll", "drag", "ax_action", "hover"}
+            had_mutating_step = any(
+                bool(item.get("ok")) and str(item.get("type") or "") in visual_mutating_kinds
+                for item in logs
+            )
+
             need_image = observe_after and not is_tab_guard and (
                 image_policy == "always" or (image_policy == "auto" and (len(entries) < 3 or has_visual_failure))
             )
 
             content = []
             img_info = "image=omitted"
+            visual_changed_tag = ""
             if need_image:
                 try:
                     jpeg_bytes, iw, ih, src_kind, _ = capture_jpeg_and_digest(self.cua, wid, max_edge, target_coord_size=coord_space)
                     coord_space = (iw, ih)
+                    try:
+                        from io import BytesIO
+                        from PIL import Image as _PilImg
+                        with _PilImg.open(BytesIO(jpeg_bytes)) as _act_im:
+                            self._last_visual_digest[wid] = image_visual_digest(_act_im)
+                    except Exception:
+                        pass
                     img_info = f"image={iw}x{ih} src={src_kind}"
                     content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
                 except Exception as exc:
                     img_info = f"image=failed({exc})"
+            elif observe_after and not is_tab_guard and image_policy == "auto" and ax_diff_unchanged and had_mutating_step:
+                try:
+                    pil_img = capture_prepared_pil(self.cua, wid, max_edge, target_coord_size=coord_space)
+                    cur_digest = image_visual_digest(pil_img)
+                    prev_digest = self._last_visual_digest.get(wid)
+                    self._last_visual_digest[wid] = cur_digest
+                    if prev_digest is not None and cur_digest != prev_digest:
+                        jpeg_bytes = encode_pil_to_jpeg(pil_img, quality=72)
+                        coord_space = pil_img.size
+                        img_info = f"image={pil_img.width}x{pil_img.height} src=printwindow"
+                        visual_changed_tag = " visual_changed=true"
+                        content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
+                except Exception:
+                    pass
 
             collage_info = ""
             if isinstance(collage_path, str) and collage_path.strip() and captures:
@@ -404,7 +452,7 @@ class CuaWindowsServer:
                 return f"{base} ({det})" if det else base
 
             logs_text = "\n".join(_fmt_log(item) for item in logs)
-            text_out = f'wid={wid} title="{title_after}" coord_space={coord_space[0]}x{coord_space[1]} executed={len(logs)} any_failed={any_failed} {img_info}{collage_info} latency_ms={ms:.1f}\n{logs_text}'
+            text_out = f'wid={wid} title="{title_after}" coord_space={coord_space[0]}x{coord_space[1]} executed={len(logs)} any_failed={any_failed} {img_info}{visual_changed_tag}{collage_info} latency_ms={ms:.1f}\n{logs_text}'
             if is_tab_guard:
                 expected_tab = prev_title or ""
                 text_out += (
@@ -412,9 +460,6 @@ class CuaWindowsServer:
                     "Yielded without sending input; re-observe or open a dedicated browser window (new_window: true)."
                 )
             elif observe_after:
-                diff_body: str | None = None
-                if ax_mode == "diff" or (ax_mode == "auto" and prev_entries and prev_title == title_after and not any_failed):
-                    diff_body = format_ax_diff(prev_entries, entries, win_size=(bw, bh), coord_space=coord_space)
                 if diff_body is not None:
                     text_out += "\n" + diff_body
                 else:
@@ -427,6 +472,10 @@ class CuaWindowsServer:
             wid = int(wid_raw) if wid_raw is not None else None
             self.cache.clear(wid)
             self.uia.clear(wid)
+            if wid is None:
+                self._last_visual_digest.clear()
+            else:
+                self._last_visual_digest.pop(wid, None)
             if self.overlay is not None:
                 self.overlay.hide_now()
             if wid is None:

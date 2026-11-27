@@ -29,6 +29,7 @@ $script:WalkCacheReq.Add([System.Windows.Automation.TogglePattern]::Pattern)
 $script:WalkCacheReq.Add([System.Windows.Automation.TogglePattern]::ToggleStateProperty)
 $script:WalkCacheReq.Add([System.Windows.Automation.ValuePattern]::Pattern)
 $script:WalkCacheReq.Add([System.Windows.Automation.ValuePattern]::ValueProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.InvokePattern]::Pattern)
 
 function Get-RelBounds($el, [int]$rx0, [int]$ry0) {
     try {
@@ -159,18 +160,23 @@ function Invoke-Extract($req) {
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     $visited = 0
     for ($attempt = 0; $attempt -lt $maxAttempts; $attempt++) {
-        $tabList.Clear(); $chromeCtrl.Clear(); $chromeMenu.Clear(); $docs.Clear(); $seen.Clear(); $visited = 0
+        $tabList.Clear(); $chromeCtrl.Clear(); $chromeMenu.Clear(); $docs.Clear(); $seen.Clear(); $visited = 0; $cPruned = 0
         $q = New-Object System.Collections.Queue
-        $q.Enqueue([pscustomobject]@{ el = $root; cached = $false; menu = $false; tab = $false; tabItem = $false })
-        while ($q.Count -gt 0 -and $visited -lt 900) {
-            $cur = $q.Dequeue(); $visited++; $el = $cur.el
+        $q.Enqueue([pscustomobject]@{ el = $root; cached = $false; menu = $false; tab = $false; tabItem = $false; parentTiny = $false })
+        while ($q.Count -gt 0 -and $visited -lt 900 -and ($visited + $cPruned) -lt 3600) {
+            $cur = $q.Dequeue(); $el = $cur.el
             try {
                 $sn = Get-NodeSnap $el ([bool]$cur.cached)
                 $ct = $sn.ct
                 if ($ct -eq 'MenuBar' -or $ct -eq 'ScrollBar') { continue }
+                $r = $sn.rect
+                $hasRect = (-not $r.IsEmpty -and -not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y) -and -not [double]::IsNaN($r.X))
+                $isTiny = ($ct -ne 'Window' -and $ct -ne 'Document') -and ((-not $hasRect) -or $r.Width -le 2 -or $r.Height -le 2)
+                $offWin = $hasRect -and (($r.X + $r.Width -le $rx0) -or ($r.Y + $r.Height -le $ry0) -or ($r.X -ge ($rx0 + $rw0)) -or ($r.Y -ge ($ry0 + $rh0)))
+                if ([bool]$cur.parentTiny -and ($isTiny -or $offWin)) { $cPruned++; continue }
+                $visited++
                 if ($ct -eq 'Document') {
-                    $r = $sn.rect
-                    $dr = if (-not $r.IsEmpty -and -not [double]::IsInfinity($r.X) -and $r.Width -gt 0 -and $r.Height -gt 0) { @([int]([Math]::Round($r.X) - $rx0), [int]([Math]::Round($r.Y) - $ry0), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height)) } else { @(0, 0, $rw0, $rh0) }
+                    $dr = if ($hasRect -and $r.Width -gt 0 -and $r.Height -gt 0) { @([int]([Math]::Round($r.X) - $rx0), [int]([Math]::Round($r.Y) - $ry0), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height)) } else { @(0, 0, $rw0, $rh0) }
                     if (($dr[0] + $dr[2] -gt 0) -and ($dr[1] + $dr[3] -gt 0) -and ($dr[0] -lt $rw0) -and ($dr[1] -lt $rh0)) {
                         [void]$docs.Add([pscustomobject]@{ el = $el; rect = $dr })
                     }
@@ -189,7 +195,7 @@ function Invoke-Extract($req) {
                 }
                 $child = $script:Walker.GetFirstChild($el, $script:WalkCacheReq); $cCount = 0
                 while ($null -ne $child -and $cCount -lt 160 -and $q.Count -lt 1600) {
-                    $q.Enqueue([pscustomobject]@{ el = $child; cached = $true; menu = $inMenu; tab = $inTab; tabItem = $inTabItem })
+                    $q.Enqueue([pscustomobject]@{ el = $child; cached = $true; menu = $inMenu; tab = $inTab; tabItem = $inTabItem; parentTiny = $isTiny })
                     $child = $script:Walker.GetNextSibling($child, $script:WalkCacheReq); $cCount++
                 }
             } catch {}
@@ -214,24 +220,62 @@ function Invoke-Extract($req) {
         for ($m = 0; $m -lt [Math]::Min($mCap, $chromeMenu.Count); $m++) { [void]$chromeEntries.Add($chromeMenu[$m]) }
     }
     $mainWeb = New-Object System.Collections.ArrayList; $sidebarWeb = New-Object System.Collections.ArrayList; $mainTexts = New-Object System.Collections.ArrayList
+    $promotedRows = New-Object 'System.Collections.Generic.HashSet[string]'
+    $nativeRows = New-Object 'System.Collections.Generic.HashSet[string]'
+    $wPruned = 0
     foreach ($docObj in $docs) {
         $docEl = $docObj.el; $dr = $docObj.rect
         $wq = New-Object System.Collections.Queue
-        $wq.Enqueue([pscustomobject]@{ el = $docEl; cached = $false; tab = $false; tabItem = $false })
-        while ($wq.Count -gt 0 -and $visited -lt $maxNodes -and ([Math]::Min($tabList.Count, 24) + $chromeEntries.Count + $mainWeb.Count) -lt $maxElems) {
-            $cur = $wq.Dequeue(); $visited++; $el = $cur.el
+        $wq.Enqueue([pscustomobject]@{ el = $docEl; cached = $false; tab = $false; tabItem = $false; parentTiny = $false; parentList = $false; clickRow = $null })
+        while ($wq.Count -gt 0 -and $visited -lt $maxNodes -and ($visited + $wPruned) -lt ($maxNodes * 4) -and ([Math]::Min($tabList.Count, 24) + $chromeEntries.Count + $mainWeb.Count) -lt $maxElems) {
+            $cur = $wq.Dequeue(); $el = $cur.el
             try {
                 $sn = Get-NodeSnap $el ([bool]$cur.cached)
                 $ct = $sn.ct
                 if ($ct -eq 'ScrollBar') { continue }
+                $r = $sn.rect
+                $hasRect = (-not $r.IsEmpty -and -not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y) -and -not [double]::IsNaN($r.X))
+                $isTiny = ($ct -ne 'Document') -and ((-not $hasRect) -or $r.Width -le 2 -or $r.Height -le 2)
+                $offWin = $hasRect -and (($r.X + $r.Width -le $rx0) -or ($r.Y + $r.Height -le $ry0) -or ($r.X -ge ($rx0 + $rw0)) -or ($r.Y -ge ($ry0 + $rh0)))
+                if ([bool]$cur.parentTiny -and ($isTiny -or $offWin)) { $wPruned++; continue }
+                $visited++
                 $inTab = [bool]$cur.tab -or ($ct -eq 'Tab')
                 $inTabItem = [bool]$cur.tabItem -or ($ct -eq 'TabItem')
+                $isList = ($ct -eq 'List' -or $ct -eq 'Menu')
+                $nextClickRow = if ($isList) { $null } else { $cur.clickRow }
+                if ($null -eq $nextClickRow -and [bool]$cur.parentList -and ($ct -eq 'Group' -or $ct -eq 'Pane' -or $ct -eq 'Custom') -and $hasRect -and (-not $offWin)) {
+                    if ($r.Width -ge 20 -and $r.Width -le 600 -and $r.Height -ge 16 -and $r.Height -le 88) {
+                        $invP = $null
+                        try {
+                            $hasInv = if ([bool]$cur.cached) { $el.TryGetCachedPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invP) } else { $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invP) }
+                            if ($hasInv -and $null -ne $invP) {
+                                $rKey = "$([int][Math]::Floor(($r.X - $rx0) / 4))|$([int][Math]::Floor(($r.Y - $ry0) / 4))|$([int][Math]::Floor($r.Height / 4))"
+                                $nextClickRow = [pscustomobject]@{ el = $el; rect = $r; rid = $sn.rid; hwnd = $sn.hwnd; enabled = $sn.enabled; key = $rKey }
+                            }
+                        } catch {}
+                    }
+                }
                 if (($script:Interactive -contains $ct) -or ($ct -eq 'Text')) {
                     $entry = Build-Entry $el $ct $sn.rect $sn.name $sn.enabled $sn.hwnd $sn.rid $rx0 $ry0 $rw0 $rh0 $true $inTab ([bool]$cur.tabItem) ([bool]$cur.cached) $seen
                     if ($null -ne $entry) {
+                        $promoted = $false
+                        if ($null -ne $cur.clickRow) {
+                            $rowObj = $cur.clickRow
+                            if ($ct -ne 'Text') {
+                                [void]$nativeRows.Add($rowObj.key)
+                            } elseif ((-not $nativeRows.Contains($rowObj.key)) -and (-not $promotedRows.Contains($rowObj.key)) -and (-not [string]::IsNullOrWhiteSpace($entry.label))) {
+                                $rowEntry = Build-Entry $rowObj.el 'MenuItem' $rowObj.rect $entry.label $rowObj.enabled $rowObj.hwnd $rowObj.rid $rx0 $ry0 $rw0 $rh0 $true $false $false $false $seen
+                                if ($null -ne $rowEntry) {
+                                    [void]$promotedRows.Add($rowObj.key)
+                                    $entry = $rowEntry
+                                    $promoted = $true
+                                }
+                            }
+                        }
                         $b = $entry.bounds
-                        $isLeftSide = ($dr[2] -gt 960) -and ($ct -eq 'Hyperlink' -or $ct -eq 'Text') -and (($b[0] + $b[2]) -lt ($dr[0] + 240)) -and ($b[1] -gt ($dr[1] + 68))
+                        $isLeftSide = (-not $promoted) -and ($dr[2] -gt 960) -and ($ct -eq 'Hyperlink' -or $ct -eq 'Text') -and (($b[0] + $b[2]) -lt ($dr[0] + 240)) -and ($b[1] -gt ($dr[1] + 68))
                         if ($entry.is_tab) { if ($tabList.Count -lt 80) { [void]$tabList.Add($entry) } }
+                        elseif ($promoted) { [void]$mainWeb.Add($entry) }
                         elseif ($isLeftSide) { if ($sidebarWeb.Count -lt 40) { [void]$sidebarWeb.Add($entry) } }
                         elseif ($ct -eq 'Text') { if ($mainTexts.Count -lt 50) { [void]$mainTexts.Add($entry) } }
                         else { [void]$mainWeb.Add($entry) }
@@ -239,7 +283,7 @@ function Invoke-Extract($req) {
                 }
                 $child = $script:Walker.GetFirstChild($el, $script:WalkCacheReq); $cCount = 0
                 while ($null -ne $child -and $cCount -lt 180 -and $wq.Count -lt ($maxNodes * 2)) {
-                    $wq.Enqueue([pscustomobject]@{ el = $child; cached = $true; tab = $inTab; tabItem = $inTabItem })
+                    $wq.Enqueue([pscustomobject]@{ el = $child; cached = $true; tab = $inTab; tabItem = $inTabItem; parentTiny = $isTiny; parentList = $isList; clickRow = $nextClickRow })
                     $child = $script:Walker.GetNextSibling($child, $script:WalkCacheReq); $cCount++
                 }
             } catch {}

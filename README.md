@@ -4,11 +4,13 @@ By [Julio Lena](https://quietmage.com) · [@JulioLena](https://x.com/JulioLena)
 
 Local desktop Computer Use MCP server + cross-platform CLI + Agent Skill (zero-dependency native Swift on macOS; lightweight Python stdlib + `Pillow` on Windows and Linux) for operating desktop applications, simulators, and already-open browsers in the background with minimal focus and cursor disruption.
 
-> **Status & Maintenance Notice (Read First)**
+> **Status, Intent & Architecture Notice (Read First)**
 >
-> This repository is a **public snapshot** of a working, tested local Computer Use setup that I built for my own workflow. **I do not actively maintain this repository**, and it does **not** mirror everything I keep or continue evolving privately.
+> This repository is a **reference idea and working proof-of-concept**—not a polished production codebase, and not something I put heavy architectural effort into. The code structure is intentionally rough in places (for example, the macOS engine lives in a single multi-thousand-line Swift file rather than a cleanly factored module hierarchy) because the goal was simply to prove out the OS mechanics quickly, not to showcase software architecture.
 >
-> Everything here works and passes tests as of this snapshot, so treat it as a solid, nearly ready starting point. If you (or an AI agent setting this up later) run into OS drift after a future macOS or Windows update, expect to make small localized adjustments rather than opening maintenance issues. Fork freely under the MIT license.
+> The real intent is for you (or your agent) to understand **what it does and how the OS pieces fit together**—background capture, collapsed-container accessibility pruning, non-interference input tiers, and occlusion-clipped overlays—and re-implement those ideas cleanly inside your own stack. That said, everything here is tested and usable right now if you just want to drop it in and run it as-is.
+>
+> **I do not actively maintain this repository**, and it does **not** mirror everything I keep or continue evolving privately. If future macOS or Windows updates cause OS drift, expect to make localized adjustments or build your own cleaner implementation from these concepts. Fork freely under the MIT license.
 
 ---
 

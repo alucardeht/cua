@@ -531,6 +531,7 @@ private final class CaptureManager: @unchecked Sendable {
     private let hwQueue = DispatchQueue(label: "cua.macos.hwcap", qos: .userInitiated)
     private var hwTimedOutUntil: Date = .distantPast
     private var sckTimedOutUntil: Date = .distantPast
+    private var lastRoiHashByWindow: [Int: UInt64] = [:]
 
     func reapIdleStreams(maxIdleSeconds: TimeInterval = 20.0) {
         let now = Date()
@@ -560,9 +561,11 @@ private final class CaptureManager: @unchecked Sendable {
             if let slot = slots.removeValue(forKey: wid) {
                 toStop.append(slot)
             }
+            lastRoiHashByWindow.removeValue(forKey: wid)
         } else {
             toStop = Array(slots.values)
             slots.removeAll()
+            lastRoiHashByWindow.removeAll()
             hwTimedOutUntil = .distantPast
             sckTimedOutUntil = .distantPast
         }
@@ -809,10 +812,7 @@ private final class CaptureManager: @unchecked Sendable {
         return (data, w, h, sourceKind, prepared)
     }
 
-    func quickRoiSignature(windowID: Int, maxEdge: Int = 640, expectedSize: CGSize? = nil) -> UInt64? {
-        guard let (rawCG, _) = captureCGImage(windowID: windowID, maxEdge: maxEdge, preferCachedMaxAgeMs: 0.0, expectedSize: expectedSize) else {
-            return nil
-        }
+    func hashCGImage64x64(_ rawCG: CGImage) -> UInt64? {
         let side = 64
         var gray = [UInt8](repeating: 0, count: side * side)
         guard let cs = CGColorSpace(name: CGColorSpace.linearGray),
@@ -827,6 +827,32 @@ private final class CaptureManager: @unchecked Sendable {
             hash &*= 1099511628211
         }
         return hash
+    }
+
+    func recordObservedRoiHash(windowID: Int, cg: CGImage) {
+        guard let h = hashCGImage64x64(cg) else { return }
+        lock.lock()
+        lastRoiHashByWindow[windowID] = h
+        lock.unlock()
+    }
+
+    func recordObservedRoiHash(windowID: Int, hash: UInt64) {
+        lock.lock()
+        lastRoiHashByWindow[windowID] = hash
+        lock.unlock()
+    }
+
+    func lastObservedRoiHash(windowID: Int) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastRoiHashByWindow[windowID]
+    }
+
+    func quickRoiSignature(windowID: Int, maxEdge: Int = 640, expectedSize: CGSize? = nil) -> UInt64? {
+        guard let (rawCG, _) = captureCGImage(windowID: windowID, maxEdge: maxEdge, preferCachedMaxAgeMs: 0.0, expectedSize: expectedSize) else {
+            return nil
+        }
+        return hashCGImage64x64(rawCG)
     }
 }
 
@@ -1638,6 +1664,10 @@ private func waitForPopulatedWebAreaIfEmpty(webRoot: AXUIElement, appElem: AXUIE
     }
 }
 
+private func shouldPruneCollapsedNode(parentTiny: Bool, isTiny: Bool, offWin: Bool) -> Bool {
+    return parentTiny && (isTiny || offWin)
+}
+
 private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements: Int = 150, preserveIDs: Bool = false) -> [AXElemEntry] {
     guard AXIsProcessTrusted() else { return [] }
     let appElem = AXUIElementCreateApplication(winInfo.pid)
@@ -1690,19 +1720,27 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
         webAreas.removeAll(keepingCapacity: true)
         visited = 0
 
-        // Pass 1: Walk window chrome while deferring AXWebArea subtrees and skipping AXMenuBar
-        var chromeQueue: [(node: AXUIElement, underMenu: Bool, underTabGroup: Bool)] = [(root, false, false)]
+        // Pass 1: Walk window chrome while deferring AXWebArea subtrees, skipping AXMenuBar, and 2-hop pruning collapsed containers
+        var chromeQueue: [(node: AXUIElement, underMenu: Bool, underTabGroup: Bool, parentTiny: Bool)] = [(root, false, false, false)]
         var cIdx = 0
-        while cIdx < chromeQueue.count && visited < 800 {
+        var cPruned = 0
+        while cIdx < chromeQueue.count && visited < 800 && (visited + cPruned) < 3200 {
             let cur = chromeQueue[cIdx]
             cIdx += 1
-            visited += 1
 
             let snap = copyAXBatchSnapshot(cur.node)
             let role = snap.role
             if role == "AXMenuBar" {
                 continue
             }
+            let isTiny = (role != "AXWindow" && role != "AXWebArea" && role != "AXApplication")
+                && ((snap.rect != nil && (snap.rect!.width <= 2.0 || snap.rect!.height <= 2.0)) || snap.subrole == "AXEmptyGroup")
+            let offWin = (snap.rect != nil && !snap.rect!.intersects(winInfo.bounds))
+            if shouldPruneCollapsedNode(parentTiny: cur.parentTiny, isTiny: isTiny, offWin: offWin) {
+                cPruned += 1
+                continue
+            }
+            visited += 1
             if role == "AXWebArea" {
                 let rel: CGRect
                 if let r = snap.rect {
@@ -1741,7 +1779,7 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
             let children = resolveNodeChildren(node: cur.node, snap: snap, inWebArea: false)
             if !children.isEmpty {
                 for ch in children.prefix(220) where chromeQueue.count < 1600 {
-                    chromeQueue.append((ch, inMenu, inTabStrip))
+                    chromeQueue.append((ch, inMenu, inTabStrip, isTiny))
                 }
             }
         }
@@ -1797,18 +1835,30 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
         waitForPopulatedWebAreaIfEmpty(webRoot: firstWeb.0, appElem: appElem, winInfo: winInfo, budgetMs: 600)
     }
 
+    var promotedRowKeys: Set<String> = []
+    var nativeInteractiveRowKeys: Set<String> = []
+    var webPruned = 0
+
     for (webRoot, webRect) in webAreas {
-        var webQueue: [(node: AXUIElement, underTabGroup: Bool, webDepth: Int)] = [(webRoot, false, 1)]
+        var webQueue: [(node: AXUIElement, underTabGroup: Bool, webDepth: Int, parentTiny: Bool, parentWasList: Bool, clickableRow: (element: AXUIElement, rect: CGRect, key: String)?)] = [(webRoot, false, 1, false, false, nil)]
         var wIdx = 0
-        while wIdx < webQueue.count && visited < maxNodes && (min(tabEntries.count, 24) + pageWebEntries.count) < maxElements {
+        while wIdx < webQueue.count && visited < maxNodes && (visited + webPruned) < maxNodes * 4 && (min(tabEntries.count, 24) + pageWebEntries.count) < maxElements {
             if !hasNestedWebArea && (min(tabEntries.count, 24) + chromeEntries.count + outerWebEntries.count) >= maxElements {
                 break
             }
             let cur = webQueue[wIdx]
             wIdx += 1
-            visited += 1
 
             let snap = copyAXBatchSnapshot(cur.node)
+            let isTiny = snap.role != "AXWebArea"
+                && ((snap.rect != nil && (snap.rect!.width <= 2.0 || snap.rect!.height <= 2.0)) || snap.subrole == "AXEmptyGroup")
+            let offWin = (snap.rect != nil && !snap.rect!.intersects(winInfo.bounds))
+            if shouldPruneCollapsedNode(parentTiny: cur.parentTiny, isTiny: isTiny, offWin: offWin) {
+                webPruned += 1
+                continue
+            }
+            visited += 1
+
             let isNestedWeb = !CFEqual(cur.node, webRoot) && snap.role == "AXWebArea"
             let nextDepth = isNestedWeb ? (cur.webDepth + 1) : cur.webDepth
             if nextDepth >= 2 {
@@ -1818,7 +1868,51 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
                 }
             }
             let inTabStrip = cur.underTabGroup || snap.role == "AXTabGroup"
-            if let entry = extractElementIfUseful(node: cur.node, snap: snap, winInfo: winInfo, inWebArea: true, inTabGroup: inTabStrip, seenKeys: &seenKeys) {
+            let isListContainer = (snap.role == "AXList" || snap.role == "AXMenu" || snap.subrole == "AXContentList")
+            var nextClickableRow = isListContainer ? nil : cur.clickableRow
+            if nextClickableRow == nil, cur.parentWasList,
+               (snap.role == "AXGroup" || snap.role == "AXGenericElement"),
+               let r = snap.rect, snap.children.count >= 1, snap.children.count <= 8 {
+                let rel = CGRect(
+                    x: r.origin.x - winInfo.bounds.origin.x,
+                    y: r.origin.y - winInfo.bounds.origin.y,
+                    width: r.width,
+                    height: r.height
+                )
+                let visibleCompact = rel.maxX > 0 && rel.maxY > 0
+                    && rel.minX < winInfo.bounds.width && rel.minY < winInfo.bounds.height
+                    && rel.width >= 20 && rel.width <= 600 && rel.height >= 16 && rel.height <= 88
+                if visibleCompact, copyAXActions(cur.node).contains("AXPress") {
+                    let rKey = "\(Int(rel.minX / 4))|\(Int(rel.minY / 4))|\(Int(rel.height / 4))"
+                    nextClickableRow = (cur.node, rel, rKey)
+                }
+            }
+
+            if var entry = extractElementIfUseful(node: cur.node, snap: snap, winInfo: winInfo, inWebArea: true, inTabGroup: inTabStrip, seenKeys: &seenKeys) {
+                if let row = cur.clickableRow {
+                    if entry.role != "AXStaticText" {
+                        nativeInteractiveRowKeys.insert(row.key)
+                    } else if !nativeInteractiveRowKeys.contains(row.key) && !promotedRowKeys.contains(row.key) {
+                        let lbl = (!entry.title.isEmpty ? entry.title : entry.value).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !lbl.isEmpty {
+                            promotedRowKeys.insert(row.key)
+                            entry = AXElemEntry(
+                                id: "",
+                                element: row.element,
+                                role: "AXMenuItem",
+                                subrole: "",
+                                title: String(lbl.prefix(64)),
+                                value: "",
+                                rect: row.rect,
+                                enabled: entry.enabled,
+                                selected: false,
+                                inWebArea: true,
+                                isTab: false,
+                                actions: ["AXPress"]
+                            )
+                        }
+                    }
+                }
                 let isLeftSidebar = webRect.width > 960
                     && (entry.role == "AXLink" || entry.role == "AXStaticText")
                     && entry.rect.maxX < (webRect.minX + 240)
@@ -1849,7 +1943,7 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
             let children = resolveNodeChildren(node: cur.node, snap: snap, inWebArea: true)
             if !children.isEmpty {
                 for ch in children.prefix(250) where webQueue.count < maxNodes * 2 {
-                    webQueue.append((ch, inTabStrip, nextDepth))
+                    webQueue.append((ch, inTabStrip, nextDepth, isTiny, isListContainer, nextClickableRow))
                 }
             }
         }
@@ -6112,6 +6206,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
             if let (jpegData, iw, ih, srcKind, outCG) = captureBox.value {
                 if reqCrop == nil {
                     coordSpace = CGSize(width: iw, height: ih)
+                    CaptureManager.shared.recordObservedRoiHash(windowID: wid, cg: outCG)
                 }
                 imgInfo = "image=\(iw)x\(ih) jpeg_bytes=\(jpegData.count) src=\(srcKind)"
                 if let sp = savePath, !sp.isEmpty {
@@ -6210,19 +6305,49 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let hasVisualFailure = logs.contains {
             (($0["ok"] as? Bool) == false) && !nonVisualFailTiers.contains(($0["tier"] as? String) ?? "")
         }
+        let canDiff = observeAfter && !isTabSwitchedGuard && ((axMode == "diff") || (axMode == "auto" && !prevEntries.isEmpty && prevTitle == shortTitle && !anyFailed))
+        let diffTextOpt: String? = canDiff ? formatAXDiff(prev: prevEntries, curr: entries, winBounds: winAfter.bounds, coordSpace: coordSpace) : nil
+        let axDiffUnchanged = (diffTextOpt != nil && diffTextOpt!.contains("(no DOM changes)"))
+        let visualMutatingKinds: Set<String> = ["click", "select", "key", "scroll", "drag", "ax_action", "hover"]
+        let hadMutatingStep = logs.contains { l in
+            ((l["ok"] as? Bool) == true) && visualMutatingKinds.contains((l["type"] as? String) ?? "")
+        }
+
         let needImage = observeAfter && !isTabSwitchedGuard && (imagePolicy == "always" || (imagePolicy == "auto" && (entries.count < 3 || hasVisualFailure)))
 
         var content: [[String: Any]] = []
         var imgInfo = "image=omitted"
+        var visualChangedTag = ""
         if needImage {
-            if let (jpegData, iw, ih, srcKind, _) = CaptureManager.shared.captureJPEG(windowID: winAfter.windowID, maxEdge: maxEdge, quality: 0.72, preferCachedMaxAgeMs: 25.0, targetCoordSize: coordSpace, expectedSize: winAfter.bounds.size) {
+            if let (jpegData, iw, ih, srcKind, outCG) = CaptureManager.shared.captureJPEG(windowID: winAfter.windowID, maxEdge: maxEdge, quality: 0.72, preferCachedMaxAgeMs: 25.0, targetCoordSize: coordSpace, expectedSize: winAfter.bounds.size) {
                 coordSpace = CGSize(width: iw, height: ih)
+                CaptureManager.shared.recordObservedRoiHash(windowID: wid, cg: outCG)
                 imgInfo = "image=\(iw)x\(ih) src=\(srcKind)"
                 content.append([
                     "type": "image",
                     "data": jpegData.base64EncodedString(),
                     "mimeType": "image/jpeg"
                 ])
+            }
+        } else if observeAfter && !isTabSwitchedGuard && imagePolicy == "auto" && axDiffUnchanged && hadMutatingStep {
+            // Defense-in-depth: when a mutating action yields zero AX diff, verify pixels once against last observed hash
+            if let (rawCG, srcKind) = CaptureManager.shared.captureCGImage(windowID: winAfter.windowID, maxEdge: maxEdge, preferCachedMaxAgeMs: 0.0, expectedSize: winAfter.bounds.size),
+               let curHash = CaptureManager.shared.hashCGImage64x64(rawCG) {
+                let prevHash = CaptureManager.shared.lastObservedRoiHash(windowID: wid)
+                CaptureManager.shared.recordObservedRoiHash(windowID: wid, hash: curHash)
+                if let ph = prevHash, curHash != ph {
+                    let prepared = prepareCGImage(rawCG, maxEdge: maxEdge, exactTargetSize: coordSpace)
+                    if let (jpegData, iw, ih) = encodeJPEG(prepared, quality: 0.72) {
+                        coordSpace = CGSize(width: iw, height: ih)
+                        imgInfo = "image=\(iw)x\(ih) src=\(srcKind)"
+                        visualChangedTag = " visual_changed=true"
+                        content.append([
+                            "type": "image",
+                            "data": jpegData.base64EncodedString(),
+                            "mimeType": "image/jpeg"
+                        ])
+                    }
+                }
             }
         }
         var collageInfo = ""
@@ -6251,13 +6376,12 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
             }
             return base
         }.joined(separator: "\n")
-        var textOut = "wid=\(wid) title=\"\(shortTitle)\" coord_space=\(Int(coordSpace.width))x\(Int(coordSpace.height)) executed=\(logs.count) any_failed=\(anyFailed) \(imgInfo)\(collageInfo) latency_ms=\(String(format: "%.1f", ms))\n\(logsText)"
+        var textOut = "wid=\(wid) title=\"\(shortTitle)\" coord_space=\(Int(coordSpace.width))x\(Int(coordSpace.height)) executed=\(logs.count) any_failed=\(anyFailed) \(imgInfo)\(visualChangedTag)\(collageInfo) latency_ms=\(String(format: "%.1f", ms))\n\(logsText)"
         if isTabSwitchedGuard {
             let expectedTab = prevTitle ?? ""
             textOut += "\n--- TAB GUARD ---\nActive browser tab changed from \"\(expectedTab)\" to \"\(shortTitle)\". Yielded without sending input; re-observe or open a dedicated browser window (new_window: true)."
         } else if observeAfter {
-            let canDiff = (axMode == "diff") || (axMode == "auto" && !prevEntries.isEmpty && prevTitle == shortTitle && !anyFailed)
-            if canDiff, let diffText = formatAXDiff(prev: prevEntries, curr: entries, winBounds: winAfter.bounds, coordSpace: coordSpace) {
+            if let diffText = diffTextOpt {
                 textOut += "\n" + diffText
             } else {
                 textOut += "\n--- AX (\(entries.count)) ---\n" + formatAXLines(entries, winBounds: winAfter.bounds, coordSpace: coordSpace)
@@ -6558,6 +6682,12 @@ struct CUAMacOSMain {
             let visArea = visStrips.reduce(0.0) { $0 + Double($1.width * $1.height) }
             expect(abs(visArea - 300.0 * 800.0) < 1.0, "subtract_overlapping_occluders_area")
             expect(subtractOccludingRects(baseWin, occluders: [baseWin]).isEmpty, "subtract_full_occlusion_empty")
+
+            // 2-hop collapsed-container pruning (preserves 0px anchor -> visible popover, prunes collapsed drawers)
+            expect(!shouldPruneCollapsedNode(parentTiny: false, isTiny: true, offWin: false), "prune_allow_first_tiny_hop")
+            expect(!shouldPruneCollapsedNode(parentTiny: true, isTiny: false, offWin: false), "prune_keep_visible_popover_under_zero_anchor")
+            expect(shouldPruneCollapsedNode(parentTiny: true, isTiny: true, offWin: false), "prune_collapsed_drawer_descendant")
+            expect(shouldPruneCollapsedNode(parentTiny: true, isTiny: false, offWin: true), "prune_offscreen_under_tiny")
 
             // JSON-RPC framing with leading blank lines, spaces, Content-Type header, and case-insensitive Content-Length
             let body2 = "{\"jsonrpc\":\"2.0\",\"id\":2}"

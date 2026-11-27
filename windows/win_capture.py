@@ -88,6 +88,17 @@ def capture_prepared_pil(
     return img
 
 
+def image_visual_digest(img: Image.Image) -> bytes:
+    thumb = img.convert("L").resize((64, 64))
+    return hashlib.sha256(thumb.tobytes()).digest()
+
+
+def encode_pil_to_jpeg(img: Image.Image, quality: int = 72) -> bytes:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
 def capture_jpeg_and_digest(
     cua_mod: Any,
     window_id: int,
@@ -114,15 +125,12 @@ def capture_jpeg_and_digest(
         else:
             rgb.save(dest, format="JPEG", quality=85, optimize=True)
         saved_resolved = str(dest)
-    buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=72, optimize=True)
-    return (buf.getvalue(), out_w, out_h, "printwindow", saved_resolved)
+    return (encode_pil_to_jpeg(rgb, quality=72), out_w, out_h, "printwindow", saved_resolved)
 
 
 def quick_visual_digest(cua_mod: Any, window_id: int) -> bytes | None:
     try:
         img = cua_mod._capture_window_image(int(window_id))
-        thumb = img.convert("L").resize((64, 64))
-        return hashlib.sha256(thumb.tobytes()).digest()
+        return image_visual_digest(img)
     except Exception:
         return None

@@ -2235,9 +2235,10 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
             pass
         chosen_win = h["pick_target_ax_window"](app_ref, win_x, win_y)
         if chosen_win is not None:
-            queue.append((chosen_win, False, False, 1))
+            queue.append((chosen_win, False, False, 1, False))
 
         visited = 0
+        pruned = 0
         interactive_roles = {
             "AXButton",
             "AXLink",
@@ -2256,20 +2257,33 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
             "AXStaticText",
             "AXHeading",
         }
-        while queue and visited < max_nodes:
-            node, in_web, in_tab_strip, tier = queue.pop(0)
-            visited += 1
+        while queue and visited < max_nodes and (visited + pruned) < max_nodes * 4:
+            node, in_web, in_tab_strip, tier, parent_tiny = queue.pop(0)
             try:
                 role = get_str_attr(node, "AXRole")
                 if role in {"AXMenuBar", "AXMenuBarItem"}:
                     continue
+                b = get_bounds(node)
+                subrole = get_str_attr(node, "AXSubrole")
+                is_tiny = (role not in {"AXWindow", "AXWebArea", "AXApplication"}) and (
+                    (b is not None and (b[2] <= 2 or b[3] <= 2)) or subrole == "AXEmptyGroup"
+                )
+                off_win = (
+                    b is not None
+                    and win_w > 0
+                    and win_h > 0
+                    and (b[0] - win_x + b[2] <= 0 or b[1] - win_y + b[3] <= 0 or b[0] - win_x >= win_w or b[1] - win_y >= win_h)
+                )
+                if parent_tiny and (is_tiny or off_win):
+                    pruned += 1
+                    continue
+                visited += 1
                 node_label_low = (get_str_attr(node, "AXTitle") or get_str_attr(node, "AXDescription")).lower()
                 now_in_web = in_web or (role == "AXWebArea")
                 now_tab_strip = in_tab_strip or role in BROWSER_TAB_ROLES or (
                     role in {"AXToolbar", "AXTabGroup"} and node_label_low in {"tabs", "tab bar", "panels"}
                 )
                 now_tier = 0 if role in {"AXDialog", "AXSheet", "AXPopover", "AXAlertDialog", "AXLandmarkMain"} else (2 if (tier != 0 and role == "AXLandmarkContentInfo") else tier)
-                b = get_bounds(node)
                 if b and b[2] > 2 and b[3] > 2 and role in interactive_roles:
                     rel_x = b[0] - win_x
                     rel_y = b[1] - win_y
@@ -2309,7 +2323,7 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
                                 for idx in range(c_len):
                                     c_ptr = cf.CFArrayGetValueAtIndex(ch_ref, idx)
                                     if c_ptr and len(queue) + visited < max_nodes * 2:
-                                        queue.append((cf.CFRetain(c_ptr), now_in_web, now_tab_strip, now_tier))
+                                        queue.append((cf.CFRetain(c_ptr), now_in_web, now_tab_strip, now_tier, is_tiny))
                         finally:
                             cf.CFRelease(ch_ref)
             finally:
@@ -2412,22 +2426,27 @@ $interactive = @('Button','Hyperlink','Edit','ComboBox','CheckBox','RadioButton'
 $items = @()
 for ($attempt = 0; $attempt -lt 2; $attempt++) {{
     $queue = New-Object System.Collections.Queue
-    $queue.Enqueue([pscustomobject]@{{ el = $root; web = $false; tab = $false }})
+    $queue.Enqueue([pscustomobject]@{{ el = $root; web = $false; tab = $false; parentTiny = $false }})
     $items = @()
     $visited = 0
+    $pruned = 0
     $sawDoc = $false
-    while ($queue.Count -gt 0 -and $visited -lt {int(max_nodes)}) {{
+    while ($queue.Count -gt 0 -and $visited -lt {int(max_nodes)} -and ($visited + $pruned) -lt ({int(max_nodes)} * 4)) {{
         $cur = $queue.Dequeue()
-        $visited++
         $el = $cur.el
         try {{
             $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\\.', ''
             $name = [string]$el.Current.Name
+            $rect = $el.Current.BoundingRectangle
+            $hasRect = (-not $rect.IsEmpty -and -not [double]::IsInfinity($rect.X) -and -not [double]::IsInfinity($rect.Y) -and -not [double]::IsNaN($rect.X))
+            $isTiny = ($ct -ne 'Window' -and $ct -ne 'Document') -and ((-not $hasRect) -or $rect.Width -le 2 -or $rect.Height -le 2)
+            $offWin = $hasRect -and (($rect.X + $rect.Width -le {int(root_x)}) -or ($rect.Y + $rect.Height -le {int(root_y)}) -or ($rect.X -ge ({int(root_x)} + {int(root_w)})) -or ($rect.Y -ge ({int(root_y)} + {int(root_h)})))
+            if ([bool]$cur.parentTiny -and ($isTiny -or $offWin)) {{ $pruned++; continue }}
+            $visited++
             if ($ct -eq 'Document') {{ $sawDoc = $true }}
             $inWeb = [bool]$cur.web -or ($ct -eq 'Document')
             $inTab = [bool]$cur.tab -or ($ct -eq 'Tab' -or $ct -eq 'TabItem')
-            $rect = $el.Current.BoundingRectangle
-            if (-not $rect.IsEmpty -and -not [double]::IsInfinity($rect.X) -and -not [double]::IsInfinity($rect.Y) -and -not [double]::IsNaN($rect.X) -and $rect.Width -gt 2 -and $rect.Height -gt 2 -and ($interactive -contains $ct)) {{
+            if ($hasRect -and $rect.Width -gt 2 -and $rect.Height -gt 2 -and ($interactive -contains $ct)) {{
                 $rx = [int]([Math]::Round($rect.X) - {int(root_x)})
                 $ry = [int]([Math]::Round($rect.Y) - {int(root_y)})
                 $rw = [int][Math]::Round($rect.Width)
@@ -2462,7 +2481,7 @@ for ($attempt = 0; $attempt -lt 2; $attempt++) {{
             $child = $walker.GetFirstChild($el)
             $cCount = 0
             while ($null -ne $child -and $cCount -lt 80 -and ($queue.Count + $visited) -lt ({int(max_nodes)} * 2)) {{
-                $queue.Enqueue([pscustomobject]@{{ el = $child; web = $inWeb; tab = $inTab }})
+                $queue.Enqueue([pscustomobject]@{{ el = $child; web = $inWeb; tab = $inTab; parentTiny = $isTiny }})
                 $child = $walker.GetNextSibling($child)
                 $cCount++
             }}

@@ -729,6 +729,41 @@ class CuaWindowsMcpTests(unittest.TestCase):
                 proc.stderr.close()
             self.assertEqual(rc, 0)
 
+    def test_visual_change_detection_on_empty_ax_diff(self):
+        fake_cua = make_fake_cua_mod()
+        frame_color = [(30, 40, 50)]
+        fake_cua._capture_window_image = lambda wid: Image.new("RGB", (1280, 720), frame_color[0])
+        items = [
+            {"role": "Button", "label": "Actions", "value": "", "bounds": [100, 100, 120, 32], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False},
+            {"role": "Button", "label": "Filter", "value": "", "bounds": [240, 100, 100, 32], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False},
+            {"role": "Text", "label": "Campaigns", "value": "", "bounds": [40, 40, 140, 24], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False},
+        ]
+        server = win_mcp.CuaWindowsServer(cua_mod=fake_cua, uia_worker=FakeUIAWorker(items=items))
+
+        # Initial observe records baseline 64x64 visual digest
+        obs = server.handle_tool_call("cua_observe", {"window_id": 4242, "image": True})
+        self.assertEqual(len(obs["content"]), 2)
+
+        # Click producing empty AX diff AND identical pixels must keep image omitted
+        act_same = server.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "click", "id": "e1"}], "image": "auto", "settle_ms": 0},
+        )
+        self.assertEqual(len(act_same["content"]), 1)
+        self.assertIn("image=omitted", act_same["content"][0]["text"])
+        self.assertNotIn("visual_changed=true", act_same["content"][0]["text"])
+
+        # Click producing empty AX diff while pixels actually changed (e.g. unexposed popover) must attach JPEG + visual_changed=true
+        frame_color[0] = (235, 240, 245)
+        act_changed = server.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "click", "id": "e1"}], "image": "auto", "settle_ms": 0},
+        )
+        self.assertEqual(len(act_changed["content"]), 2)
+        self.assertEqual(act_changed["content"][1]["type"], "image")
+        self.assertIn("visual_changed=true", act_changed["content"][0]["text"])
+        self.assertIn("(no AX changes)", act_changed["content"][0]["text"])
+
 
 @unittest.skipUnless(sys.platform == "win32", "Requires Windows desktop")
 class LiveWindowsMcpIntegrationTests(unittest.TestCase):
