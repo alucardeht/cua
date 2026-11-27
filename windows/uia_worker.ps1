@@ -1,0 +1,506 @@
+$ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8NoBom
+[Console]::OutputEncoding = $utf8NoBom
+$deskCode = 'using System; using System.Runtime.InteropServices; public class CuaWinDesk { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr OpenDesktopW(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess); [DllImport("user32.dll")] public static extern bool SetThreadDesktop(IntPtr hDesktop); [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value); }'
+try {
+    Add-Type -TypeDefinition $deskCode -ErrorAction SilentlyContinue | Out-Null
+    try { [void][CuaWinDesk]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch {}
+    $hDesk = [CuaWinDesk]::OpenDesktopW("Default", 0, $false, 0x01FF)
+    if ($hDesk -ne [IntPtr]::Zero) { [void][CuaWinDesk]::SetThreadDesktop($hDesk) }
+} catch {}
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$script:Walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$script:Interactive = @('Button','Hyperlink','Edit','ComboBox','CheckBox','RadioButton','MenuItem','TabItem','Slider','ListItem','TreeItem','DataItem','SplitButton')
+$script:Cache = @{}
+$script:WalkCacheReq = New-Object System.Windows.Automation.CacheRequest
+$script:WalkCacheReq.TreeScope = [System.Windows.Automation.TreeScope]::Element
+$script:WalkCacheReq.TreeFilter = [System.Windows.Automation.Automation]::ControlViewCondition
+$script:WalkCacheReq.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.AutomationElement]::IsPasswordProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.AutomationElement]::RuntimeIdProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.SelectionItemPattern]::Pattern)
+$script:WalkCacheReq.Add([System.Windows.Automation.SelectionItemPattern]::IsSelectedProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.TogglePattern]::Pattern)
+$script:WalkCacheReq.Add([System.Windows.Automation.TogglePattern]::ToggleStateProperty)
+$script:WalkCacheReq.Add([System.Windows.Automation.ValuePattern]::Pattern)
+$script:WalkCacheReq.Add([System.Windows.Automation.ValuePattern]::ValueProperty)
+
+function Get-RelBounds($el, [int]$rx0, [int]$ry0) {
+    try {
+        $r = $el.Current.BoundingRectangle
+        if ($r.IsEmpty -or [double]::IsInfinity($r.X) -or [double]::IsInfinity($r.Y) -or [double]::IsNaN($r.X) -or $r.Width -le 0 -or $r.Height -le 0) { return $null }
+        return @([int]([Math]::Round($r.X) - $rx0), [int]([Math]::Round($r.Y) - $ry0), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
+    } catch { return $null }
+}
+
+function Read-ElemState($el, [string]$ct, [bool]$inTab, [int]$rx0, [int]$ry0, [bool]$full = $false, [bool]$useCached = $false) {
+    $sel = $false; $hasSel = $false; $toggle = ''; $val = ''; $isPwd = $false; $focused = $false
+    if ($full) {
+        try { $focused = [bool]$el.Current.HasKeyboardFocus } catch {}
+    }
+    $checkSel = $full -or $inTab -or ($ct -eq 'TabItem') -or ($ct -eq 'RadioButton') -or ($ct -eq 'ListItem') -or ($ct -eq 'TreeItem') -or ($ct -eq 'DataItem')
+    if ($checkSel) {
+        $sp = $null
+        try {
+            $gotSp = if ($useCached) { $el.TryGetCachedPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp) } else { $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp) }
+            if ($gotSp -and $null -ne $sp) {
+                $hasSel = $true
+                $sel = if ($useCached) { [bool]$sp.Cached.IsSelected } else { [bool]$sp.Current.IsSelected }
+            }
+        } catch {}
+    }
+    $checkToggle = $full -or ($ct -eq 'CheckBox') -or ($ct -eq 'Button') -or ($ct -eq 'MenuItem') -or ($ct -eq 'SplitButton')
+    if ($checkToggle) {
+        $tp = $null
+        try {
+            $gotTp = if ($useCached) { $el.TryGetCachedPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp) } else { $el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp) }
+            if ($gotTp -and $null -ne $tp) {
+                $toggle = if ($useCached) { [string]$tp.Cached.ToggleState } else { [string]$tp.Current.ToggleState }
+                if (-not $hasSel) { $sel = ($toggle -eq 'On') }
+            }
+        } catch {}
+    }
+    $checkVal = $full -or ($ct -eq 'Edit') -or ($ct -eq 'ComboBox') -or ($ct -eq 'Slider')
+    if ($checkVal) {
+        try { $isPwd = if ($useCached) { [bool]$el.Cached.IsPassword } else { [bool]$el.Current.IsPassword } } catch {}
+        if (-not $isPwd) {
+            $vp = $null
+            try {
+                $gotVp = if ($useCached) { $el.TryGetCachedPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) } else { $el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) }
+                if ($gotVp -and $null -ne $vp) {
+                    $val = if ($useCached) { [string]$vp.Cached.Value } else { [string]$vp.Current.Value }
+                    $valCap = if ($full) { 8192 } else { 160 }
+                    if ($val.Length -gt $valCap) { $val = $val.Substring(0, $valCap) }
+                }
+            } catch {}
+        }
+    }
+    $b = if ($full) { Get-RelBounds $el $rx0 $ry0 } else { $null }
+    return @{ selected = $sel; has_selection = $hasSel; toggle_state = $toggle; value = $val.Trim(); is_password = $isPwd; focused = $focused; bounds = $b }
+}
+
+function Build-Entry($el, [string]$ct, $rect, [string]$rawName, [bool]$isEnabled, [int]$nativeHwnd, [string]$rid, [int]$rx0, [int]$ry0, [int]$rw0, [int]$rh0, [bool]$inWeb, [bool]$inTab, [bool]$inTabItem, [bool]$useCached, $seen) {
+    if ($rect.IsEmpty -or [double]::IsInfinity($rect.X) -or [double]::IsInfinity($rect.Y) -or [double]::IsNaN($rect.X) -or $rect.Width -lt 6 -or $rect.Height -lt 6) { return $null }
+    $rx = [int]([Math]::Round($rect.X) - $rx0); $ry = [int]([Math]::Round($rect.Y) - $ry0)
+    $rw = [int][Math]::Round($rect.Width); $rh = [int][Math]::Round($rect.Height)
+    if (($rx + $rw -le 0) -or ($ry + $rh -le 0) -or ($rx -ge $rw0) -or ($ry -ge $rh0)) { return $null }
+    $bx0 = $rx; $by0 = $ry; $bw0 = $rw; $bh0 = $rh
+    if ($bx0 -lt 0) { $bw0 = $bw0 + $bx0; $bx0 = 0 }
+    if ($by0 -lt 0) { $bh0 = $bh0 + $by0; $by0 = 0 }
+    if (($bx0 + $bw0) -gt $rw0) { $bw0 = $rw0 - $bx0 }
+    if (($by0 + $bh0) -gt $rh0) { $bh0 = $rh0 - $by0 }
+    if ($bw0 -lt 6 -or $bh0 -lt 6) { return $null }
+    $name = $rawName.Replace([string][char]0x200B, '').Replace("`r", ' ').Replace("`n", ' ').Trim()
+    if ($ct -eq 'Text') {
+        if ($name.Length -lt 2) { return $null }
+        $st = @{ selected = $false; has_selection = $false; value = ''; is_password = $false }
+    } else {
+        $st = Read-ElemState $el $ct $inTab $rx0 $ry0 $false $useCached
+    }
+    $val = [string]$st.value
+    if ($ct -eq 'Hyperlink' -and [string]::IsNullOrEmpty($name) -and [string]::IsNullOrEmpty($val)) { return $null }
+    $dedup = "$ct|$name|$val|$([int][Math]::Floor($bx0 / 4))|$([int][Math]::Floor($by0 / 4))"
+    if ($seen.Contains($dedup)) { return $null }
+    [void]$seen.Add($dedup)
+    $isTab = ($ct -eq 'TabItem') -or ($inTab -and (-not $inTabItem) -and ($ct -eq 'RadioButton' -or ($ct -eq 'Button' -and $st.has_selection)))
+    return [pscustomobject]@{
+        el = $el; role = [string]$ct; label = $name; value = $val
+        bounds = @([int]$bx0, [int]$by0, [int]$bw0, [int]$bh0)
+        enabled = $isEnabled; selected = [bool]$st.selected
+        is_password = [bool]$st.is_password; hwnd = $nativeHwnd
+        runtime_id = $rid; in_web_content = [bool]$inWeb; is_tab = [bool]$isTab
+    }
+}
+
+function Get-NodeSnap($el, [bool]$useCached) {
+    $props = if ($useCached) { $el.Cached } else { $el.Current }
+    $ct = $props.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+    $rid = ''
+    try {
+        $rawRid = if ($useCached) { $el.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::RuntimeIdProperty) } else { $el.GetRuntimeId() }
+        if ($rawRid -is [System.Array]) { $rid = ($rawRid -join '.') }
+    } catch {}
+    return [pscustomobject]@{ ct = $ct; rect = $props.BoundingRectangle; name = [string]$props.Name; enabled = [bool]$props.IsEnabled; hwnd = [int]$props.NativeWindowHandle; rid = $rid }
+}
+
+function Test-BelongsToHwnd($el, [int64]$targetHwnd) {
+    if ($null -eq $el -or $targetHwnd -le 0) { return $false }
+    $cur = $el
+    for ($d = 0; $d -lt 32 -and $null -ne $cur; $d++) {
+        try {
+            $nh = [int64]$cur.Current.NativeWindowHandle
+            if ($nh -eq $targetHwnd) { return $true }
+            $cur = $script:Walker.GetParent($cur)
+        } catch { break }
+    }
+    return $false
+}
+
+function Invoke-Extract($req) {
+    $hwnd = [int64]$req.hwnd; $rx0 = [int]$req.root_x; $ry0 = [int]$req.root_y
+    $rw0 = [int]$req.root_w; $rh0 = [int]$req.root_h
+    $maxNodes = if ($req.max_nodes) { [int]$req.max_nodes } else { 2400 }
+    $maxElems = if ($req.max_elements) { [int]$req.max_elements } else { 150 }
+    $freshlyEnabled = [bool]$req.freshly_enabled
+    $prefix = ([string]$hwnd) + ':'
+    foreach ($k in @($script:Cache.Keys)) { if ($k.StartsWith($prefix)) { $script:Cache.Remove($k) } }
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+    if ($null -eq $root) { return @{ ok = $true; items = @(); all_tabs = @(); has_document = $false } }
+    $maxAttempts = if ($freshlyEnabled) { 4 } else { 1 }
+    $tabList = New-Object System.Collections.ArrayList
+    $chromeCtrl = New-Object System.Collections.ArrayList
+    $chromeMenu = New-Object System.Collections.ArrayList
+    $docs = New-Object System.Collections.ArrayList
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $visited = 0
+    for ($attempt = 0; $attempt -lt $maxAttempts; $attempt++) {
+        $tabList.Clear(); $chromeCtrl.Clear(); $chromeMenu.Clear(); $docs.Clear(); $seen.Clear(); $visited = 0
+        $q = New-Object System.Collections.Queue
+        $q.Enqueue([pscustomobject]@{ el = $root; cached = $false; menu = $false; tab = $false; tabItem = $false })
+        while ($q.Count -gt 0 -and $visited -lt 900) {
+            $cur = $q.Dequeue(); $visited++; $el = $cur.el
+            try {
+                $sn = Get-NodeSnap $el ([bool]$cur.cached)
+                $ct = $sn.ct
+                if ($ct -eq 'MenuBar' -or $ct -eq 'ScrollBar') { continue }
+                if ($ct -eq 'Document') {
+                    $r = $sn.rect
+                    $dr = if (-not $r.IsEmpty -and -not [double]::IsInfinity($r.X) -and $r.Width -gt 0 -and $r.Height -gt 0) { @([int]([Math]::Round($r.X) - $rx0), [int]([Math]::Round($r.Y) - $ry0), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height)) } else { @(0, 0, $rw0, $rh0) }
+                    if (($dr[0] + $dr[2] -gt 0) -and ($dr[1] + $dr[3] -gt 0) -and ($dr[0] -lt $rw0) -and ($dr[1] -lt $rh0)) {
+                        [void]$docs.Add([pscustomobject]@{ el = $el; rect = $dr })
+                    }
+                    continue
+                }
+                $inMenu = [bool]$cur.menu -or ($ct -eq 'Menu')
+                $inTab = [bool]$cur.tab -or ($ct -eq 'Tab')
+                $inTabItem = [bool]$cur.tabItem -or ($ct -eq 'TabItem')
+                if ($script:Interactive -contains $ct) {
+                    $entry = Build-Entry $el $ct $sn.rect $sn.name $sn.enabled $sn.hwnd $sn.rid $rx0 $ry0 $rw0 $rh0 $false $inTab ([bool]$cur.tabItem) ([bool]$cur.cached) $seen
+                    if ($null -ne $entry) {
+                        if ($entry.is_tab) { if ($tabList.Count -lt 80) { [void]$tabList.Add($entry) } }
+                        elseif ($ct -eq 'MenuItem' -or $inMenu) { if ($chromeMenu.Count -lt 40) { [void]$chromeMenu.Add($entry) } }
+                        elseif ($chromeCtrl.Count -lt 60) { [void]$chromeCtrl.Add($entry) }
+                    }
+                }
+                $child = $script:Walker.GetFirstChild($el, $script:WalkCacheReq); $cCount = 0
+                while ($null -ne $child -and $cCount -lt 160 -and $q.Count -lt 1600) {
+                    $q.Enqueue([pscustomobject]@{ el = $child; cached = $true; menu = $inMenu; tab = $inTab; tabItem = $inTabItem })
+                    $child = $script:Walker.GetNextSibling($child, $script:WalkCacheReq); $cCount++
+                }
+            } catch {}
+        }
+        $browserNeedsDoc = $freshlyEnabled -and ($tabList.Count -gt 0) -and ($docs.Count -eq 0)
+        $emptyWindow = ($docs.Count -eq 0) -and ($tabList.Count -eq 0) -and ($chromeCtrl.Count -eq 0) -and ($visited -lt 8)
+        if ((-not $browserNeedsDoc -and -not $emptyWindow) -or $attempt -eq ($maxAttempts - 1)) { break }
+        Start-Sleep -Milliseconds 110
+    }
+    if ($freshlyEnabled -and $docs.Count -gt 0) {
+        $firstDoc = $docs[0].el
+        for ($w = 0; $w -lt 8; $w++) {
+            try { if ($null -ne $script:Walker.GetFirstChild($firstDoc)) { break } } catch {}
+            Start-Sleep -Milliseconds 60
+        }
+    }
+    $chromeEntries = New-Object System.Collections.ArrayList
+    foreach ($x in $chromeCtrl) { [void]$chromeEntries.Add($x) }
+    $remChrome = [Math]::Max(0, 90 - ([Math]::Min($tabList.Count, 24) + $chromeEntries.Count))
+    if ($remChrome -gt 0 -and $chromeMenu.Count -gt 0) {
+        $mCap = if ($docs.Count -eq 0 -and ($tabList.Count + $chromeEntries.Count) -lt 10) { $remChrome } else { [Math]::Min(10, $remChrome) }
+        for ($m = 0; $m -lt [Math]::Min($mCap, $chromeMenu.Count); $m++) { [void]$chromeEntries.Add($chromeMenu[$m]) }
+    }
+    $mainWeb = New-Object System.Collections.ArrayList; $sidebarWeb = New-Object System.Collections.ArrayList; $mainTexts = New-Object System.Collections.ArrayList
+    foreach ($docObj in $docs) {
+        $docEl = $docObj.el; $dr = $docObj.rect
+        $wq = New-Object System.Collections.Queue
+        $wq.Enqueue([pscustomobject]@{ el = $docEl; cached = $false; tab = $false; tabItem = $false })
+        while ($wq.Count -gt 0 -and $visited -lt $maxNodes -and ([Math]::Min($tabList.Count, 24) + $chromeEntries.Count + $mainWeb.Count) -lt $maxElems) {
+            $cur = $wq.Dequeue(); $visited++; $el = $cur.el
+            try {
+                $sn = Get-NodeSnap $el ([bool]$cur.cached)
+                $ct = $sn.ct
+                if ($ct -eq 'ScrollBar') { continue }
+                $inTab = [bool]$cur.tab -or ($ct -eq 'Tab')
+                $inTabItem = [bool]$cur.tabItem -or ($ct -eq 'TabItem')
+                if (($script:Interactive -contains $ct) -or ($ct -eq 'Text')) {
+                    $entry = Build-Entry $el $ct $sn.rect $sn.name $sn.enabled $sn.hwnd $sn.rid $rx0 $ry0 $rw0 $rh0 $true $inTab ([bool]$cur.tabItem) ([bool]$cur.cached) $seen
+                    if ($null -ne $entry) {
+                        $b = $entry.bounds
+                        $isLeftSide = ($dr[2] -gt 960) -and ($ct -eq 'Hyperlink' -or $ct -eq 'Text') -and (($b[0] + $b[2]) -lt ($dr[0] + 240)) -and ($b[1] -gt ($dr[1] + 68))
+                        if ($entry.is_tab) { if ($tabList.Count -lt 80) { [void]$tabList.Add($entry) } }
+                        elseif ($isLeftSide) { if ($sidebarWeb.Count -lt 40) { [void]$sidebarWeb.Add($entry) } }
+                        elseif ($ct -eq 'Text') { if ($mainTexts.Count -lt 50) { [void]$mainTexts.Add($entry) } }
+                        else { [void]$mainWeb.Add($entry) }
+                    }
+                }
+                $child = $script:Walker.GetFirstChild($el, $script:WalkCacheReq); $cCount = 0
+                while ($null -ne $child -and $cCount -lt 180 -and $wq.Count -lt ($maxNodes * 2)) {
+                    $wq.Enqueue([pscustomobject]@{ el = $child; cached = $true; tab = $inTab; tabItem = $inTabItem })
+                    $child = $script:Walker.GetNextSibling($child, $script:WalkCacheReq); $cCount++
+                }
+            } catch {}
+        }
+    }
+    $emittedTabs = New-Object System.Collections.ArrayList
+    if ($tabList.Count -le 24) {
+        foreach ($tb in $tabList) { [void]$emittedTabs.Add($tb) }
+    } else {
+        $selIdx = -1
+        for ($ti = 0; $ti -lt $tabList.Count; $ti++) { if ($tabList[$ti].selected) { $selIdx = $ti; break } }
+        $startIdx = if ($selIdx -ge 0) { [Math]::Max(0, [Math]::Min($selIdx - 12, $tabList.Count - 24)) } else { 0 }
+        for ($ti = $startIdx; $ti -lt [Math]::Min($tabList.Count, $startIdx + 24); $ti++) { [void]$emittedTabs.Add($tabList[$ti]) }
+    }
+    $allInter = New-Object System.Collections.ArrayList
+    foreach ($bucket in @($emittedTabs, $chromeEntries, $mainWeb, $sidebarWeb)) { foreach ($it in $bucket) { [void]$allInter.Add($it) } }
+    $filteredTexts = New-Object System.Collections.ArrayList
+    foreach ($st in $mainTexts) {
+        $sl = if ($st.value) { $st.value } else { $st.label }
+        $sb = $st.bounds; $scx = $sb[0] + ($sb[2] / 2.0); $scy = $sb[1] + ($sb[3] / 2.0); $dup = $false
+        foreach ($inter in $allInter) {
+            $il = if ($inter.label) { $inter.label } else { $inter.value }
+            if (-not [string]::IsNullOrEmpty($sl) -and ($il -eq $sl -or $il.Contains($sl))) {
+                $ib = $inter.bounds
+                if (($scx -ge ($ib[0] - 4) -and $scx -le ($ib[0] + $ib[2] + 4) -and $scy -ge ($ib[1] - 4) -and $scy -le ($ib[1] + $ib[3] + 4)) -or ([Math]::Abs($ib[0] - $sb[0]) -lt 28 -and [Math]::Abs($ib[1] - $sb[1]) -lt 18)) {
+                    $dup = $true; break
+                }
+            }
+        }
+        if (-not $dup) { [void]$filteredTexts.Add($st) }
+    }
+    $combined = New-Object System.Collections.ArrayList
+    foreach ($bucket in @($emittedTabs, $chromeEntries, $mainWeb, $filteredTexts, $sidebarWeb)) {
+        foreach ($it in $bucket) { if ($combined.Count -ge $maxElems) { break }; [void]$combined.Add($it) }
+        if ($combined.Count -ge $maxElems) { break }
+    }
+    $outList = New-Object System.Collections.ArrayList
+    $idx = 0
+    foreach ($it in $combined) {
+        $idx++; $eid = 'e' + [string]$idx; $script:Cache[$prefix + $eid] = $it.el
+        [void]$outList.Add([pscustomobject]@{
+            id = $eid; role = $it.role; label = $it.label; value = $it.value; bounds = $it.bounds
+            enabled = $it.enabled; selected = $it.selected; is_password = $it.is_password
+            hwnd = $it.hwnd; runtime_id = $it.runtime_id; in_web_content = $it.in_web_content; is_tab = $it.is_tab
+        })
+    }
+    $allTabsOut = New-Object System.Collections.ArrayList
+    $tIdx = 0
+    foreach ($tb in $tabList) {
+        $tIdx++; $tid = 't' + [string]$tIdx
+        if (-not $script:Cache.ContainsKey($prefix + $tid)) { $script:Cache[$prefix + $tid] = $tb.el }
+        [void]$allTabsOut.Add([pscustomobject]@{
+            id = $tid; role = $tb.role; label = $tb.label; value = $tb.value; bounds = $tb.bounds
+            enabled = $tb.enabled; selected = $tb.selected; is_password = $false
+            hwnd = $tb.hwnd; runtime_id = $tb.runtime_id; in_web_content = $tb.in_web_content; is_tab = $true
+        })
+    }
+    return @{ ok = $true; items = $outList.ToArray(); all_tabs = $allTabsOut.ToArray(); has_document = ($docs.Count -gt 0) }
+}
+
+function Invoke-ScrollOp($req) {
+    $hwnd = [int64]$req.hwnd; $eid = [string]$req.eid; $rx0 = [int]$req.root_x; $ry0 = [int]$req.root_y
+    $rw0 = [int]$req.root_w; $rh0 = [int]$req.root_h; $absX = [double]$req.abs_x; $absY = [double]$req.abs_y
+    $dy = [int]$req.dy_lines; $dx = [int]$req.dx_lines
+    $seed = $null
+    if ($eid -and $script:Cache.ContainsKey(([string]$hwnd) + ':' + $eid)) { $seed = $script:Cache[([string]$hwnd) + ':' + $eid] }
+    if ($null -eq $seed) {
+        try {
+            $cand = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point($absX, $absY)))
+            if ($null -ne $cand -and (Test-BelongsToHwnd $cand $hwnd)) {
+                $seed = $cand
+            }
+        } catch {}
+    }
+    $cur = $seed
+    for ($d = 0; $d -lt 16 -and $null -ne $cur; $d++) {
+        try {
+            $sp = $null
+            if ($cur.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$sp)) {
+                $vOk = ($dy -ne 0) -and [bool]$sp.Current.VerticallyScrollable
+                $hOk = ($dx -ne 0) -and [bool]$sp.Current.HorizontallyScrollable
+                if ($vOk -or $hOk) {
+                    $beforeV = [double]$sp.Current.VerticalScrollPercent; $beforeH = [double]$sp.Current.HorizontalScrollPercent
+                    $vAmt = [System.Windows.Automation.ScrollAmount]::NoAmount; $hAmt = [System.Windows.Automation.ScrollAmount]::NoAmount
+                    if ($vOk) { $vAmt = if ($dy -lt 0) { if ([Math]::Abs($dy) -ge 6) { [System.Windows.Automation.ScrollAmount]::LargeIncrement } else { [System.Windows.Automation.ScrollAmount]::SmallIncrement } } else { if ([Math]::Abs($dy) -ge 6) { [System.Windows.Automation.ScrollAmount]::LargeDecrement } else { [System.Windows.Automation.ScrollAmount]::SmallDecrement } } }
+                    if ($hOk) { $hAmt = if ($dx -lt 0) { if ([Math]::Abs($dx) -ge 6) { [System.Windows.Automation.ScrollAmount]::LargeIncrement } else { [System.Windows.Automation.ScrollAmount]::SmallIncrement } } else { if ([Math]::Abs($dx) -ge 6) { [System.Windows.Automation.ScrollAmount]::LargeDecrement } else { [System.Windows.Automation.ScrollAmount]::SmallDecrement } } }
+                    $reps = if ([Math]::Max([Math]::Abs($dy), [Math]::Abs($dx)) -ge 6) { 1 } else { [Math]::Max(1, [Math]::Min(4, [int][Math]::Ceiling([Math]::Max([Math]::Abs($dy), [Math]::Abs($dx)) / 2.0))) }
+                    for ($r = 0; $r -lt $reps; $r++) { $sp.Scroll($hAmt, $vAmt) }
+                    if ([Math]::Abs([double]$sp.Current.VerticalScrollPercent - $beforeV) -gt 0.01 -or [Math]::Abs([double]$sp.Current.HorizontalScrollPercent - $beforeH) -gt 0.01) {
+                        return @{ ok = $true; tier = 'tier1_uia_scroll_pattern' }
+                    }
+                }
+            }
+        } catch {}
+        try { $cur = $script:Walker.GetParent($cur) } catch { $cur = $null }
+    }
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+    if ($null -eq $root) { return @{ ok = $false; tier = 'uia_scroll_miss' } }
+    $box = $null; $cur = $seed
+    for ($d = 0; $d -lt 24 -and $null -ne $cur; $d++) {
+        try {
+            $ct = $cur.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+            if ($ct -eq 'Document' -or $ct -eq 'List' -or $ct -eq 'Tree' -or $ct -eq 'DataGrid') { $box = $cur; break }
+            $cur = $script:Walker.GetParent($cur)
+        } catch { break }
+    }
+    if ($null -eq $box) { $box = $root }
+    $dir = if ([Math]::Abs($dy) -ge [Math]::Abs($dx) -and $dy -ne 0) { if ($dy -lt 0) { 'down' } else { 'up' } } elseif ($dx -ne 0) { if ($dx -lt 0) { 'right' } else { 'left' } } else { return @{ ok = $false; tier = 'uia_scroll_noop' } }
+    $dist = [Math]::Max(1, [Math]::Max([Math]::Abs($dy), [Math]::Abs($dx))) * 52.0
+    $vpL = [double]$rx0; $vpT = [double]$ry0; $vpR = [double]($rx0 + $rw0); $vpB = [double]($ry0 + $rh0)
+    try {
+        $br = $box.Current.BoundingRectangle
+        if (-not $br.IsEmpty -and $br.Width -gt 20 -and $br.Height -gt 20) { $vpL = [Math]::Max($vpL, $br.Left); $vpT = [Math]::Max($vpT, $br.Top); $vpR = [Math]::Min($vpR, $br.Right); $vpB = [Math]::Min($vpB, $br.Bottom) }
+    } catch {}
+    $bestEl = $null; $bestGap = [double]::MaxValue
+    $rq = New-Object System.Collections.Queue; $rq.Enqueue([pscustomobject]@{ el = $box; cached = $false }); $vis = 0
+    while ($rq.Count -gt 0 -and $vis -lt 500) {
+        $item = $rq.Dequeue(); $n = $item.el; $vis++
+        try {
+            $nr = if ($item.cached) { $n.Cached.BoundingRectangle } else { $n.Current.BoundingRectangle }
+            if (-not $nr.IsEmpty -and $nr.Width -gt 2 -and $nr.Height -gt 2) {
+                $beyond = $false; $gap = [double]::MaxValue
+                if ($dir -eq 'down' -and $nr.Bottom -gt ($vpB + 2) -and $nr.Height -le ($vpB - $vpT)) { $beyond = $true; $gap = [Math]::Abs($nr.Bottom - ($vpB + $dist)) }
+                elseif ($dir -eq 'up' -and $nr.Top -lt ($vpT - 2) -and $nr.Height -le ($vpB - $vpT)) { $beyond = $true; $gap = [Math]::Abs($nr.Top - ($vpT - $dist)) }
+                elseif ($dir -eq 'right' -and $nr.Right -gt ($vpR + 2) -and $nr.Width -le ($vpR - $vpL)) { $beyond = $true; $gap = [Math]::Abs($nr.Right - ($vpR + $dist)) }
+                elseif ($dir -eq 'left' -and $nr.Left -lt ($vpL - 2) -and $nr.Width -le ($vpR - $vpL)) { $beyond = $true; $gap = [Math]::Abs($nr.Left - ($vpL - $dist)) }
+                if ($beyond -and $gap -lt $bestGap) {
+                    $sipCheck = $null
+                    if ($n.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$sipCheck)) { $bestGap = $gap; $bestEl = $sipCheck }
+                }
+            }
+            $ch = $script:Walker.GetFirstChild($n, $script:WalkCacheReq); $cc = 0
+            while ($null -ne $ch -and $cc -lt 100 -and $rq.Count -lt 900) { $rq.Enqueue([pscustomobject]@{ el = $ch; cached = $true }); $ch = $script:Walker.GetNextSibling($ch, $script:WalkCacheReq); $cc++ }
+        } catch {}
+    }
+    if ($null -ne $bestEl) { try { $bestEl.ScrollIntoView(); return @{ ok = $true; tier = 'tier1_uia_reveal_scroll' } } catch {} }
+    return @{ ok = $false; tier = 'uia_scroll_miss' }
+}
+
+function Invoke-ActOp($req) {
+    $hwnd = [int64]$req.hwnd; $eid = [string]$req.eid; $rid = [string]$req.runtime_id
+    $kind = ([string]$req.kind).ToLowerInvariant(); $actionName = [string]$req.action
+    $value = if ($null -eq $req.value) { '' } else { [string]$req.value }
+    $rx0 = [int]$req.root_x; $ry0 = [int]$req.root_y; $isTab = [bool]$req.is_tab
+    $key = ([string]$hwnd) + ':' + $eid; $target = $null
+    if ($eid -and $script:Cache.ContainsKey($key)) {
+        $cand = $script:Cache[$key]
+        try { $null = $cand.Current.ControlType; $target = $cand } catch { $target = $null }
+    }
+    if ($null -eq $target -and $rid) {
+        try {
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+            if ($null -ne $root) {
+                $ridParts = ($rid -split '\.') | ForEach-Object { [int]$_ }
+                $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::RuntimeIdProperty, [int[]]$ridParts)
+                $target = $root.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $cond)
+            }
+        } catch { $target = $null }
+    }
+    if ($null -eq $target) { return @{ ok = $false; tier = 'uia_miss' } }
+    if ($kind -eq 'read_state') {
+        $st = Read-ElemState $target '' $true $rx0 $ry0 $true $false
+        return @{ ok = $true; tier = 'read_state'; selected = $st.selected; toggle_state = $st.toggle_state; value = $st.value; is_password = $st.is_password; focused = $st.focused; bounds = $st.bounds }
+    }
+    if ($actionName -eq 'AXScrollToVisible') {
+        $sip = $null
+        try {
+            if ($target.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$sip)) { $sip.ScrollIntoView(); return @{ ok = $true; tier = 'tier1_uia_scroll'; bounds = (Get-RelBounds $target $rx0 $ry0) } }
+        } catch {}
+        return @{ ok = $false; tier = 'uia_no_pattern' }
+    }
+    if ($actionName -eq 'AXFocus') {
+        try { $target.SetFocus(); return @{ ok = $true; tier = 'tier1_uia_focus'; bounds = (Get-RelBounds $target $rx0 $ry0) } } catch { return @{ ok = $false; tier = 'uia_focus_failed' } }
+    }
+    $sipPre = $null
+    try { if ($target.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$sipPre)) { $sipPre.ScrollIntoView() } } catch {}
+    if ($kind -eq 'set_value' -or $kind -eq 'type') {
+        $vp = $null
+        try {
+            if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                if (-not $vp.Current.IsReadOnly) {
+                    $normExpected = $value.Replace("`r`n", "`n").Replace("`r", "`n")
+                    $wroteDirect = $false
+                    try { $vp.SetValue($value); $wroteDirect = $true } catch {}
+                    $rb = ''; $isPwd = $false
+                    try { $isPwd = [bool]$target.Current.IsPassword } catch {}
+                    if ($wroteDirect -and (-not $isPwd)) {
+                        for ($k = 0; $k -lt 4; $k++) {
+                            try { $rb = [string]$vp.Current.Value } catch {}
+                            $normRb = $rb.Replace("`r`n", "`n").Replace("`r", "`n")
+                            if ($normRb -eq $normExpected) { break }
+                            Start-Sleep -Milliseconds 18
+                        }
+                    }
+                    # Only call SetFocus() + retry if background ValuePattern.SetValue did not take effect
+                    $normRbFinal = $rb.Replace("`r`n", "`n").Replace("`r", "`n")
+                    if ((-not $wroteDirect) -or ((-not $isPwd) -and ($normRbFinal -ne $normExpected))) {
+                        try { $target.SetFocus(); $vp.SetValue($value); $wroteDirect = $true } catch {}
+                        if ($wroteDirect -and (-not $isPwd)) {
+                            for ($k = 0; $k -lt 4; $k++) {
+                                try { $rb = [string]$vp.Current.Value } catch {}
+                                $normRb = $rb.Replace("`r`n", "`n").Replace("`r", "`n")
+                                if ($normRb -eq $normExpected) { break }
+                                Start-Sleep -Milliseconds 20
+                            }
+                        }
+                    }
+                    if ($wroteDirect) {
+                        return @{ ok = $true; tier = 'tier1_uia_value'; readback = $rb; is_password = $isPwd; bounds = (Get-RelBounds $target $rx0 $ry0) }
+                    }
+                }
+            }
+        } catch {}
+        return @{ ok = $false; tier = 'uia_no_pattern'; bounds = (Get-RelBounds $target $rx0 $ry0) }
+    }
+    $ct = ''; try { $ct = $target.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '' } catch {}
+    $beforeSt = Read-ElemState $target $ct $isTab $rx0 $ry0 $true $false
+    if ($kind -eq 'click' -and ($isTab -or $ct -eq 'TabItem' -or $ct -eq 'RadioButton') -and $beforeSt.has_selection -and $beforeSt.selected) {
+        return @{ ok = $true; tier = 'already_selected'; selected = $true; changed = $false; bounds = $beforeSt.bounds }
+    }
+    $tier = 'uia_no_pattern'; $acted = $false
+    $preferSelect = $isTab -or ($ct -eq 'TabItem') -or ($ct -eq 'RadioButton') -or ($ct -eq 'ListItem')
+    if ($preferSelect) { try { $sp = $null; if ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) { $sp.Select(); $acted = $true; $tier = 'tier1_uia_select' } } catch {} }
+    if (-not $acted -and $ct -eq 'CheckBox') { try { $tp = $null; if ($target.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) { $tp.Toggle(); $acted = $true; $tier = 'tier1_uia_toggle' } } catch {} }
+    if (-not $acted) { try { $ip = $null; if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) { $ip.Invoke(); $acted = $true; $tier = 'tier1_uia_invoke' } } catch {} }
+    if (-not $acted) { try { $tp = $null; if ($target.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) { $tp.Toggle(); $acted = $true; $tier = 'tier1_uia_toggle' } } catch {} }
+    if (-not $acted) { try { $sp = $null; if ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) { $sp.Select(); $acted = $true; $tier = 'tier1_uia_select' } } catch {} }
+    if (-not $acted) { try { $ep = $null; if ($target.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$ep)) { $ep.Expand(); $acted = $true; $tier = 'tier1_uia_expand' } } catch {} }
+    if (-not $acted) { return @{ ok = $false; tier = 'uia_no_pattern'; bounds = $beforeSt.bounds } }
+    $isToggleOrTab = $isTab -or ($ct -eq 'TabItem') -or ($ct -eq 'CheckBox') -or ($ct -eq 'RadioButton')
+    $changed = $false; $afterSt = $beforeSt
+    if ($isToggleOrTab -and $kind -eq 'click') {
+        for ($k = 0; $k -lt 4; $k++) {
+            $afterSt = Read-ElemState $target $ct $isTab $rx0 $ry0 $true $false
+            if (($afterSt.selected -ne $beforeSt.selected) -or ($afterSt.toggle_state -ne $beforeSt.toggle_state) -or ($afterSt.value -ne $beforeSt.value)) { $changed = $true; break }
+            Start-Sleep -Milliseconds 30
+        }
+    }
+    return @{ ok = $true; tier = $tier; is_toggle_or_tab = $isToggleOrTab; changed = $changed; selected = $afterSt.selected; bounds = $afterSt.bounds }
+}
+
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    try {
+        $req = $line | ConvertFrom-Json
+        $op = [string]$req.op
+        if ($op -eq 'quit') { break }
+        elseif ($op -eq 'ping') { $res = @{ ok = $true } }
+        elseif ($op -eq 'clear') {
+            if ($null -eq $req.hwnd -or [string]$req.hwnd -eq '') { $script:Cache.Clear() }
+            else { $pfx = ([string]$req.hwnd) + ':'; foreach ($k in @($script:Cache.Keys)) { if ($k.StartsWith($pfx)) { $script:Cache.Remove($k) } } }
+            $res = @{ ok = $true }
+        }
+        elseif ($op -eq 'extract') { $res = Invoke-Extract $req }
+        elseif ($op -eq 'scroll') { $res = Invoke-ScrollOp $req }
+        elseif ($op -eq 'act') { $res = Invoke-ActOp $req }
+        else { $res = @{ ok = $false; error = 'unknown_op' } }
+        [Console]::Out.WriteLine(($res | ConvertTo-Json -Compress -Depth 5))
+    } catch {
+        [Console]::Out.WriteLine((@{ ok = $false; error = [string]$_.Exception.Message } | ConvertTo-Json -Compress))
+    }
+}

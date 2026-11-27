@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Tier 3 Win32 background input, modifiers, focus-steal preventer, and default browser resolution."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes
+import math
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from win_sendinput import MOD_VK, VK_RETURN, VK_TAB, is_live_win32
+
+
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_CHAR = 0x0102
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+WM_MBUTTONDOWN = 0x0207
+WM_MBUTTONUP = 0x0208
+WM_MOUSEHWHEEL = 0x020E
+
+MK_LBUTTON = 0x0001
+MK_RBUTTON = 0x0002
+MK_SHIFT = 0x0004
+MK_CONTROL = 0x0008
+MK_MBUTTON = 0x0010
+VK_BACK = 0x08
+
+_MODIFIER_MAP = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "shift": "shift",
+    "alt": "alt",
+    "option": "alt",
+    "win": "win",
+    "cmd": "win",
+    "command": "win",
+    "meta": "win",
+    "super": "win",
+}
+_MOD_MK = {"ctrl": MK_CONTROL, "shift": MK_SHIFT}
+
+
+def parse_modifiers(step: dict[str, Any]) -> list[str]:
+    raw = step.get("modifiers")
+    tokens: list[str] = []
+    if isinstance(raw, list):
+        tokens = [str(item) for item in raw]
+    elif isinstance(raw, str) and raw.strip():
+        tokens = [part.strip() for part in raw.split(",") if part.strip()]
+    out: list[str] = []
+    for tok in tokens:
+        mapped = _MODIFIER_MAP.get(tok.strip().lower())
+        if mapped and mapped not in out:
+            out.append(mapped)
+    return out
+
+
+def normalize_field_text(raw: str) -> str:
+    s = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip().lower()
+    for prefix in ("https://", "http://"):
+        if s.startswith(prefix):
+            s = s[len(prefix) :]
+            break
+    if s.startswith("www."):
+        s = s[4:]
+    while s.endswith("/") and len(s) > 1:
+        s = s[:-1]
+    return s
+
+
+def _collapse_line_spaces(raw: str) -> str:
+    return "\n".join(" ".join(line.split()) for line in raw.split("\n"))
+
+
+def text_value_matches(readback: str, expected: str, appended: bool = False) -> bool:
+    if expected == "":
+        return True if appended else (readback or "").strip() == ""
+    norm_rb = normalize_field_text(readback)
+    norm_exp = normalize_field_text(expected)
+    if not norm_exp:
+        return True
+    if readback == expected or norm_rb == norm_exp:
+        return True
+    if appended:
+        return (expected in (readback or "")) or (norm_exp in norm_rb)
+    flat_rb = _collapse_line_spaces(norm_rb)
+    flat_exp = _collapse_line_spaces(norm_exp)
+    if flat_rb == flat_exp:
+        return True
+    if len(flat_exp) >= 24:
+        min_len = max(1, int(len(flat_exp) * 0.96))
+        max_len = int(len(flat_exp) * 1.05) + 4
+        edge = min(24, len(flat_exp))
+        if min_len <= len(flat_rb) <= max_len and flat_rb.startswith(flat_exp[:edge]) and flat_rb.endswith(flat_exp[-edge:]):
+            return True
+    return False
+
+
+def normalize_window_title_for_tab_match(raw: str) -> str:
+    s = (raw or "").strip()
+    if s.startswith(")"):
+        return s.lower()[:64]
+    if s.startswith("("):
+        close_idx = s.find(")")
+        if close_idx > 1:
+            inside = s[1:close_idx]
+            if all(ch.isdigit() or ch in ".,+" for ch in inside):
+                s = s[close_idx + 1 :].strip()
+    return s.lower()[:64]
+
+
+def lines_to_wheel_delta(raw_lines: int) -> int:
+    val = int(raw_lines)
+    if val == 0:
+        return 0
+    if abs(val) >= 60:
+        return val
+    sign = 1 if val > 0 else -1
+    return sign * max(120, abs(val) * 60)
+
+
+class FocusStealPreventer:
+    """Restores prior foreground HWND if a background action unexpectedly steals focus while user is idle."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._token = 0
+        self._timers: list[threading.Timer] = []
+
+    @staticmethod
+    def _cursor_moved(cua_mod: Any, start_pos: tuple[int, int] | None) -> bool:
+        if start_pos is None:
+            return False
+        get_pos = getattr(cua_mod, "get_cursor_pos", None)
+        if not callable(get_pos):
+            return False
+        try:
+            cur = get_pos()
+            return cur is not None and math.hypot(cur[0] - start_pos[0], cur[1] - start_pos[1]) > 10.0
+        except Exception:
+            return False
+
+    @staticmethod
+    def _hwnd_matches_target(hwnd: int, target_hwnd: int, target_pid: int) -> bool:
+        if not hwnd:
+            return False
+        if hwnd == target_hwnd:
+            return True
+        if target_pid > 0 and is_live_win32():
+            try:
+                pid = ctypes.c_ulong(0)
+                ctypes.windll.user32.GetWindowThreadProcessId(ctypes.wintypes.HWND(hwnd), ctypes.byref(pid))
+                return int(pid.value) == target_pid
+            except Exception:
+                return False
+        return False
+
+    def capture_before(self, target_hwnd: int, cua_mod: Any) -> tuple[int, tuple[int, int] | None]:
+        get_fg = getattr(cua_mod, "get_foreground_window", None)
+        get_pos = getattr(cua_mod, "get_cursor_pos", None)
+        if not callable(get_fg):
+            return (0, None)
+        try:
+            prev_fg = int(get_fg() or 0)
+        except Exception:
+            return (0, None)
+        if not prev_fg or prev_fg == int(target_hwnd):
+            return (0, None)
+        pos = None
+        if callable(get_pos):
+            try:
+                pos = get_pos()
+            except Exception:
+                pos = None
+        return (prev_fg, pos)
+
+    @staticmethod
+    def _user_intervened(cua_mod: Any, start_pos: tuple[int, int] | None) -> bool:
+        if FocusStealPreventer._cursor_moved(cua_mod, start_pos):
+            return True
+        get_idle = getattr(cua_mod, "get_idle_ms", None)
+        if callable(get_idle):
+            try:
+                if int(get_idle()) < 260:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def restore_if_stolen(
+        self,
+        prev_fg: int,
+        start_pos: tuple[int, int] | None,
+        target_hwnd: int,
+        target_pid: int,
+        cua_mod: Any,
+        schedule_trailing: bool = True,
+    ) -> None:
+        if not prev_fg or prev_fg == int(target_hwnd):
+            return
+        get_fg = getattr(cua_mod, "get_foreground_window", None)
+        restore_fg = getattr(cua_mod, "restore_foreground_window", None)
+        if not callable(get_fg) or not callable(restore_fg):
+            return
+
+        def _check(expected_token: int | None = None) -> None:
+            if expected_token is not None:
+                with self._lock:
+                    if self._token != expected_token:
+                        return
+            if self._user_intervened(cua_mod, start_pos):
+                return
+            try:
+                cur_fg = int(get_fg() or 0)
+                if cur_fg != prev_fg and self._hwnd_matches_target(cur_fg, int(target_hwnd), int(target_pid)):
+                    restore_fg(prev_fg)
+            except Exception:
+                pass
+
+        _check()
+        if schedule_trailing and is_live_win32():
+            with self._lock:
+                self._token += 1
+                tok = self._token
+                self._timers = [t for t in self._timers if t.is_alive()]
+                for delay_s in (0.045, 0.14):
+                    timer = threading.Timer(delay_s, _check, args=(tok,))
+                    timer.daemon = True
+                    timer.start()
+                    self._timers.append(timer)
+
+    def disarm(self) -> None:
+        with self._lock:
+            self._token += 1
+            for timer in self._timers:
+                timer.cancel()
+            self._timers.clear()
+
+
+def _with_thread_modifiers(user32: Any, msg_hwnd: Any, modifiers: list[str], body: Callable[[], None]) -> None:
+    mod_vks = [MOD_VK[m] for m in modifiers if m in MOD_VK]
+    if not mod_vks or not is_live_win32():
+        body()
+        return
+    attached = False
+    cur_tid = 0
+    tgt_tid = 0
+    orig_kb = (ctypes.c_ubyte * 256)()
+    restored = False
+    try:
+        kernel32 = getattr(ctypes.windll, "kernel32", None)
+        if kernel32 is not None:
+            cur_tid = int(kernel32.GetCurrentThreadId())
+            tgt_tid = int(user32.GetWindowThreadProcessId(msg_hwnd, None))
+            if tgt_tid and cur_tid and tgt_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+            if user32.GetKeyboardState(orig_kb):
+                restored = True
+                mod_kb = (ctypes.c_ubyte * 256)(*orig_kb)
+                for vk in mod_vks:
+                    mod_kb[vk] = 0x80
+                user32.SetKeyboardState(mod_kb)
+        body()
+        if restored:
+            # Give the target UI thread a brief window to dequeue posted mouse/key messages while modifiers are active
+            time.sleep(0.025)
+    finally:
+        if restored:
+            try:
+                user32.SetKeyboardState(orig_kb)
+            except Exception:
+                pass
+        if attached:
+            try:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            except Exception:
+                pass
+
+
+def win32_background_hover(cua_mod: Any, wid: int, rx: int, ry: int) -> bool:
+    cua_mod.dispatch_window_action(wid, {"type": "move", "x": int(rx), "y": int(ry)})
+    return True
+
+
+def win32_background_click(
+    cua_mod: Any, wid: int, rx: int, ry: int, button: str, double: bool, modifiers: list[str]
+) -> bool:
+    if not modifiers or not is_live_win32():
+        payload: dict[str, Any] = {"type": "click", "x": int(rx), "y": int(ry), "button": button, "double": double}
+        if modifiers:
+            payload["modifiers"] = list(modifiers)
+        cua_mod.dispatch_window_action(wid, payload)
+        return True
+    user32 = ctypes.windll.user32
+    hwnd = ctypes.wintypes.HWND(int(wid))
+    msg_hwnd, cx, cy, _, _, _ = cua_mod._resolve_windows_target_point_full(user32, hwnd, int(rx), int(ry))
+    lp = cua_mod.pack_lparam(cx, cy)
+    mod_mask = sum(_MOD_MK.get(m, 0) for m in modifiers)
+    if button == "right":
+        down, up, btn_mask = WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON
+    elif button == "middle":
+        down, up, btn_mask = WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON
+    else:
+        down, up, btn_mask = WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON
+
+    def _post() -> None:
+        user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, mod_mask, lp)
+        user32.PostMessageW(msg_hwnd, down, btn_mask | mod_mask, lp)
+        time.sleep(0.025)
+        user32.PostMessageW(msg_hwnd, up, mod_mask, lp)
+        if double and button == "left":
+            user32.PostMessageW(msg_hwnd, WM_LBUTTONDBLCLK, btn_mask | mod_mask, lp)
+            user32.PostMessageW(msg_hwnd, WM_LBUTTONUP, mod_mask, lp)
+
+    _with_thread_modifiers(user32, msg_hwnd, modifiers, _post)
+    return True
+
+
+def win32_background_scroll(cua_mod: Any, wid: int, rx: int, ry: int, dy_lines: int, dx_lines: int) -> bool:
+    if dy_lines != 0:
+        wheel_dy = lines_to_wheel_delta(dy_lines)
+        cua_mod.dispatch_window_action(wid, {"type": "scroll", "x": int(rx), "y": int(ry), "delta": wheel_dy})
+    if dx_lines != 0:
+        wheel_dx = -lines_to_wheel_delta(dx_lines)
+        if is_live_win32() and hasattr(cua_mod, "_resolve_windows_target_point_full"):
+            user32 = ctypes.windll.user32
+            hwnd = ctypes.wintypes.HWND(int(wid))
+            msg_hwnd, cx, cy, sx, sy, _ = cua_mod._resolve_windows_target_point_full(user32, hwnd, int(rx), int(ry))
+            user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, cua_mod.pack_lparam(cx, cy))
+            wparam = (int(wheel_dx) & 0xFFFF) << 16
+            user32.PostMessageW(msg_hwnd, WM_MOUSEHWHEEL, wparam, cua_mod.pack_lparam(sx, sy))
+        else:
+            cua_mod.dispatch_window_action(wid, {"type": "scroll", "x": int(rx), "y": int(ry), "delta": wheel_dx, "dx": wheel_dx})
+    return True
+
+
+def win32_background_type(
+    cua_mod: Any,
+    wid: int,
+    rx: int | None,
+    ry: int | None,
+    text: str,
+    clear: bool,
+    submit: bool,
+    chunk_size: int = 16,
+    inter_chunk_s: float = 0.004,
+) -> bool:
+    if not is_live_win32() or not hasattr(cua_mod, "_resolve_windows_target_point_full"):
+        payload: dict[str, Any] = {"type": "set_value", "value": text, "clear": clear, "submit": submit}
+        if rx is not None and ry is not None:
+            payload["x"] = int(rx)
+            payload["y"] = int(ry)
+        cua_mod.dispatch_window_action(wid, payload)
+        return True
+    user32 = ctypes.windll.user32
+    hwnd = ctypes.wintypes.HWND(int(wid))
+    if rx is not None and ry is not None:
+        msg_hwnd, cx, cy, _, _, cls_name = cua_mod._resolve_windows_target_point_full(user32, hwnd, int(rx), int(ry))
+        lp = cua_mod.pack_lparam(cx, cy)
+        user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, lp)
+        user32.PostMessageW(msg_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp)
+        user32.PostMessageW(msg_hwnd, WM_LBUTTONUP, 0, lp)
+        time.sleep(0.04)
+    else:
+        msg_hwnd = hwnd
+        cls_name = ""
+    if clear:
+        cua_mod._send_windows_key_chord(user32, msg_hwnd, ord("A"), ["ctrl"], cls_name=cls_name)
+        time.sleep(0.028)
+        user32.PostMessageW(msg_hwnd, WM_KEYDOWN, VK_BACK, 0)
+        user32.PostMessageW(msg_hwnd, WM_KEYUP, VK_BACK, 0)
+        time.sleep(0.025)
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    is_long = len(normalized) > 40 or ("\n" in normalized)
+    sent_in_chunk = 0
+    for ch in normalized:
+        if ch == "\n":
+            user32.PostMessageW(msg_hwnd, WM_KEYDOWN, VK_RETURN, 0)
+            user32.PostMessageW(msg_hwnd, WM_KEYUP, VK_RETURN, 0)
+            sent_in_chunk = 0
+            time.sleep(max(0.015, inter_chunk_s))
+            continue
+        if ch == "\t":
+            user32.PostMessageW(msg_hwnd, WM_KEYDOWN, VK_TAB, 0)
+            user32.PostMessageW(msg_hwnd, WM_KEYUP, VK_TAB, 0)
+            sent_in_chunk = 0
+            time.sleep(max(0.012, inter_chunk_s))
+            continue
+        raw = ch.encode("utf-16-le")
+        for off in range(0, len(raw), 2):
+            unit = int.from_bytes(raw[off : off + 2], "little")
+            user32.PostMessageW(msg_hwnd, WM_CHAR, unit, 0)
+        sent_in_chunk += 1
+        if is_long and chunk_size > 0 and sent_in_chunk >= chunk_size:
+            sent_in_chunk = 0
+            time.sleep(inter_chunk_s)
+    if submit:
+        time.sleep(0.05)
+        user32.PostMessageW(msg_hwnd, WM_KEYDOWN, VK_RETURN, 0)
+        user32.PostMessageW(msg_hwnd, WM_KEYUP, VK_RETURN, 0)
+    return True
+
+
+def win32_background_drag(
+    cua_mod: Any, wid: int, fx: int, fy: int, tx: int, ty: int, button: str, steps: int, modifiers: list[str]
+) -> bool:
+    payload: dict[str, Any] = {
+        "type": "drag",
+        "from_x": int(fx),
+        "from_y": int(fy),
+        "to_x": int(tx),
+        "to_y": int(ty),
+        "button": button,
+        "steps": max(1, min(40, int(steps))),
+    }
+    if not modifiers or not is_live_win32():
+        if modifiers:
+            payload["modifiers"] = list(modifiers)
+        cua_mod.dispatch_window_action(wid, payload)
+        return True
+    user32 = ctypes.windll.user32
+    hwnd = ctypes.wintypes.HWND(int(wid))
+    msg_hwnd, _, _, _, _, _ = cua_mod._resolve_windows_target_point_full(user32, hwnd, int(fx), int(fy))
+    _with_thread_modifiers(user32, msg_hwnd, modifiers, lambda: cua_mod.dispatch_window_action(wid, payload))
+    return True
+
+
+def _extract_exe_from_command(cmd_template: str) -> str | None:
+    text = (cmd_template or "").strip()
+    if not text:
+        return None
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        if end > 1:
+            cand = text[1:end].strip()
+            return cand if Path(cand).is_file() else None
+    parts = text.split()
+    return parts[0] if (parts and Path(parts[0]).is_file()) else None
+
+
+def resolve_windows_default_browser(cua_mod: Any | None = None) -> str:
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            ) as uc:
+                prog_id, _ = winreg.QueryValueEx(uc, "ProgId")
+            if prog_id:
+                for hive, sub in (
+                    (winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command"),
+                    (winreg.HKEY_CURRENT_USER, rf"Software\Classes\{prog_id}\shell\open\command"),
+                ):
+                    try:
+                        with winreg.OpenKey(hive, sub) as ck:
+                            cmd_val, _ = winreg.QueryValueEx(ck, None)
+                        exe = _extract_exe_from_command(str(cmd_val))
+                        if exe:
+                            return exe
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+    if cua_mod is not None and hasattr(cua_mod, "list_windows"):
+        try:
+            for win in cua_mod.list_windows():
+                app_low = str(win.get("app") or "").strip().lower()
+                if app_low in {"chrome", "vivaldi", "brave", "firefox", "msedge"}:
+                    return app_low
+        except Exception:
+            pass
+    return "msedge"
+
+
+def open_url_background(cua_mod: Any, url: str | None = None, app_hint: str | None = None) -> int | None:
+    clean = (url or "").strip() or "about:blank"
+    if any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise ValueError("open_url must not contain control characters")
+    if not re.match(r"^(https?://|file://|about:blank)", clean):
+        raise ValueError("open_url must start with http://, https://, file://, or about:blank")
+    if hasattr(cua_mod, "open_browser_window"):
+        browser = (app_hint or "").strip() or resolve_windows_default_browser(cua_mod)
+        try:
+            res = cua_mod.open_browser_window(browser, url=clean, isolated=False)
+            if isinstance(res, dict) and res.get("window_id"):
+                return int(res["window_id"])
+            return None
+        except Exception:
+            if browser != "msedge":
+                res = cua_mod.open_browser_window("msedge", url=clean, isolated=False)
+                if isinstance(res, dict) and res.get("window_id"):
+                    return int(res["window_id"])
+                return None
+            raise
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/open", "-g", clean], capture_output=True, timeout=10, check=False)
+    return None

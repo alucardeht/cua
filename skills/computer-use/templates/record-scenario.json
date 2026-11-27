@@ -1,0 +1,9 @@
+[
+  {"type": "wait_ms", "ms": 1500},
+  {"type": "click", "x": 640, "y": 420},
+  {"type": "wait_ms", "ms": 1800},
+  {"type": "drag", "from_x": 935, "from_y": 286, "to_x": 820, "to_y": 286, "steps": 8},
+  {"type": "wait_ms", "ms": 1800},
+  {"type": "scroll", "x": 640, "y": 500, "delta": -360},
+  {"type": "wait_ms", "ms": 1500}
+]

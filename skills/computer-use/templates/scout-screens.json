@@ -1,0 +1,6 @@
+[
+  {"type": "click", "x": 640, "y": 420},
+  {"type": "wait_ms", "ms": 400},
+  {"type": "click", "x": 730, "y": 248},
+  {"type": "wait_ms", "ms": 400}
+]

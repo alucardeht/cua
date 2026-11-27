@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""Persistent Windows Computer-Use stdio MCP server backed by window_cua.py."""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import importlib.util
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from win_batch import execute_batch  # noqa: E402
+from win_cache import ElementCache, ROLE_ALIASES, format_ax_diff, format_ax_lines, simplify_role  # noqa: E402
+from win_capture import capture_jpeg_and_digest, compose_collage_image, compute_coord_space  # noqa: E402
+from win_input import FocusStealPreventer, open_url_background  # noqa: E402
+from win_overlay import WinVirtualCursorOverlay  # noqa: E402
+from win_sendinput import is_live_win32  # noqa: E402
+from win_uia import PersistentUIAWorker, UIAEnablementCache  # noqa: E402
+
+
+SERVER_NAME = "cua"
+SERVER_VERSION = "1.0.0"
+
+MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
+    {
+        "name": "cua_windows",
+        "description": "List visible desktop windows (window_id, pid, app, title, rect, focus) or open an app/URL without stealing focus.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "open_app": {"type": "string", "description": "Optional app name or executable path to launch without stealing focus"},
+                "open_url": {"type": "string", "description": "Optional URL to open in default browser without stealing focus"},
+                "new_window": {
+                    "type": "boolean",
+                    "description": "Optional; when true with open_app or open_url, opens a dedicated browser window sharing the active logged-in profile without stealing focus and reports new_window_id",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cua_observe",
+        "description": "Single-turn capture: screenshot AND cached UI element list (id e1..eN, hoisted tabs, selected/disabled flags) of window_id in unified coord_space pixels without stealing focus; supports optional crop and save_path.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer"},
+                "image": {"type": "boolean", "description": "Default true; set false for instant text-only element refresh"},
+                "ax": {"type": "boolean", "description": "Default true"},
+                "max_edge": {"type": "integer", "description": "Longest edge cap in px (default 1280)"},
+                "save_path": {"type": "string", "description": "Optional .png or .jpg path to write captured frame directly without shell scripts"},
+                "crop": {"type": "array", "items": {"type": "integer"}, "description": "Optional [x, y, w, h] crop rectangle in coord_space pixels"},
+            },
+            "required": ["window_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cua_act",
+        "description": "Execute a batched sequence of background-first actions in unified coord_space (Tier 1 verified UIA -> Tier 3 Win32 HWND/PostMessageW with focus-steal guard -> Tier 4 HID-idle-gated assist) and return post-action elements + conditional screenshot in one turn. Call cua_observe first before acting; never run parallel cua_act calls on the same window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer"},
+                "actions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "description": 'e.g. {"type":"click","id":"e4"} (optional modifiers, foreground) or {"type":"hover","id":"e4"} or {"type":"select","id":"e5","option":"Programming"} or {"type":"type","id":"e2","value":"hi","submit":true} (already focuses and replaces field — do NOT prepend click+ctrl+a+Delete) or {"type":"key","value":"ctrl+l"} or {"type":"scroll","delta":-5,"dx":0} or {"type":"drag","from_x":100,"from_y":200,"to_x":300,"to_y":200} or {"type":"wait_text","query":"Confirm","ms":2500} or {"type":"wait_gone","query":"Confirm","ms":2500} or {"type":"wait_change","ms":2500} or {"type":"wait_ms","ms":500} or {"type":"capture","crop":[100,100,640,360],"label":"Step 1"}',
+                    },
+                },
+                "observe_after": {"type": "boolean", "description": "Default true"},
+                "ax_mode": {
+                    "type": "string",
+                    "enum": ["auto", "diff", "full"],
+                    "description": "Default auto (compact AX diff when title stays the same and changes are localized, full AX otherwise)",
+                },
+                "image": {
+                    "type": "string",
+                    "enum": ["auto", "always", "never"],
+                    "description": "Default auto (inline JPEG only on canvas/visual apps or step failure)",
+                },
+                "allow_activate": {
+                    "type": "boolean",
+                    "description": "Default true; permit HID-idle-gated cursor/focus fallback if background tiers show no visual change",
+                },
+                "stop_on_error": {
+                    "type": "boolean",
+                    "description": "Default true; halt remaining batch steps immediately after any failed step",
+                },
+                "settle_ms": {"type": "integer", "description": "Optional post-batch settle delay in ms (default 90, 0 after wait steps)"},
+                "max_edge": {"type": "integer", "description": "Default 1280"},
+                "collage_path": {
+                    "type": "string",
+                    "description": "Optional .png or .jpg path to stitch all capture actions in this batch into a single <=1536px labeled grid collage natively",
+                },
+            },
+            "required": ["window_id", "actions"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cua_close_stream",
+        "description": "Release cached element handles and persistent UIA worker state for one window_id or all windows.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"window_id": {"type": "integer"}},
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def resolve_window_cua_path() -> Path:
+    env_override = os.environ.get("CUA_WINDOW_SCRIPT")
+    if env_override:
+        cand = Path(env_override).expanduser().resolve()
+        if cand.is_file():
+            return cand
+    here = Path(__file__).resolve()
+    for parent_idx in (1, 3):
+        if parent_idx < len(here.parents):
+            cand = here.parents[parent_idx] / "skills" / "computer-use" / "scripts" / "window_cua.py"
+            if cand.is_file():
+                return cand
+    home_hub = Path.home() / ".agents" / "skills" / "computer-use" / "scripts" / "window_cua.py"
+    if home_hub.is_file():
+        return home_hub
+    raise FileNotFoundError("Could not locate skills/computer-use/scripts/window_cua.py")
+
+
+def load_window_cua(script_path: Path | None = None):
+    target = Path(script_path) if script_path is not None else resolve_window_cua_path()
+    spec = importlib.util.spec_from_file_location("cua_window_engine", str(target))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load module spec from {target}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["cua_window_engine"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class CuaWindowsServer:
+    """Unified 4-tool CUA MCP handler for Windows reusing window_cua.py."""
+
+    def __init__(self, cua_mod: Any = None, uia_worker: PersistentUIAWorker | None = None, overlay: Any = None):
+        self._cua_mod = cua_mod
+        self.uia = uia_worker if uia_worker is not None else PersistentUIAWorker()
+        self.cache = ElementCache()
+        self.uia_enablement = UIAEnablementCache()
+        self.focus_guard = FocusStealPreventer()
+        if overlay is not None:
+            self.overlay = overlay
+        elif cua_mod is None and uia_worker is None:
+            self.overlay = WinVirtualCursorOverlay()
+        else:
+            self.overlay = None
+
+    @property
+    def cua(self) -> Any:
+        if self._cua_mod is None:
+            self._cua_mod = load_window_cua()
+        return self._cua_mod
+
+    @staticmethod
+    def _find_window(windows: list[dict[str, Any]], wid: int) -> dict[str, Any] | None:
+        for win in windows:
+            if int(win.get("window_id", 0)) == int(wid):
+                return win
+        return None
+
+    def _walk_and_cache(self, win_info: dict[str, Any], preserve_ids: bool = False) -> list[dict[str, Any]]:
+        wid = int(win_info["window_id"])
+        pid = int(win_info.get("pid") or 0)
+        bounds = win_info.get("bounds") or [0, 0, 1280, 720]
+        freshly_enabled = self.uia_enablement.apply_if_needed(pid, wid, self.cua)
+        raw: list[dict[str, Any]] = []
+        all_tabs: list[dict[str, Any]] = []
+        uia_ok = False
+        has_doc = False
+        if self.uia.is_supported():
+            if hasattr(self.uia, "extract_full"):
+                raw, all_tabs, uia_ok, has_doc = self.uia.extract_full(wid, bounds, freshly_enabled=freshly_enabled)
+            elif hasattr(self.uia, "extract_detailed"):
+                raw, uia_ok, has_doc = self.uia.extract_detailed(wid, bounds, freshly_enabled=freshly_enabled)
+            else:
+                try:
+                    raw = self.uia.extract(wid, bounds, freshly_enabled=freshly_enabled)
+                except TypeError:
+                    raw = self.uia.extract(wid, bounds)
+                uia_ok = bool(raw)
+        if not raw and not uia_ok:
+            raw = self.cua._extract_elements_safe(wid, max_elements=150, include_chrome=True) or []
+        entries = self.cache.set_entries(wid, raw, all_tabs=all_tabs if all_tabs else None, preserve_ids=preserve_ids)
+        has_tabs = any(item.get("is_tab") for item in entries)
+        if has_doc or (len(entries) > 4 and not has_tabs):
+            self.uia_enablement.mark_ready(pid)
+        return entries
+
+    def handle_tool_call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+
+        if name == "cua_windows":
+            open_app = args.get("open_app")
+            open_url = args.get("open_url")
+            new_window = bool(args.get("new_window", False))
+            spawned_wid: int | None = None
+            has_app = isinstance(open_app, str) and bool(open_app.strip())
+            has_url = isinstance(open_url, str) and bool(open_url.strip())
+            if new_window and (has_app or has_url):
+                spawned_wid = open_url_background(
+                    self.cua,
+                    url=open_url.strip() if has_url else "about:blank",
+                    app_hint=open_app.strip() if has_app else None,
+                )
+            elif has_app:
+                self.cua.launch_app(open_app.strip(), preserve_focus=True)
+            elif has_url:
+                spawned_wid = open_url_background(self.cua, url=open_url.strip())
+            windows = self.cua.list_windows()
+            lines = []
+            for w in windows:
+                bx, by, bw, bh = w.get("bounds") or [0, 0, 0, 0]
+                f_tag = (" FOCUSED" if w.get("focused") else "") + (" MINIMIZED" if w.get("minimized") else "")
+                lines.append(
+                    f'wid={w.get("window_id")} pid={w.get("pid", 0)} app="{str(w.get("app") or "")}" title="{str(w.get("title") or "")[:64]}" rect=({bx},{by} {bw}x{bh}){f_tag}'
+                )
+            ms = (time.perf_counter() - t0) * 1000.0
+            spawned_tag = f" new_window_id={spawned_wid}" if spawned_wid else ""
+            header = f"windows={len(windows)}{spawned_tag} latency_ms={ms:.1f} platform={sys.platform} uia_worker={self.uia.is_supported()}"
+            return {"content": [{"type": "text", "text": header + ("\n" + "\n".join(lines) if lines else "")}], "isError": False}
+
+        if name == "cua_observe":
+            wid = int(args.get("window_id") or 0)
+            if wid <= 0:
+                return {"content": [{"type": "text", "text": "Missing positive integer window_id"}], "isError": True}
+            win_info = self._find_window(self.cua.list_windows(), wid)
+            if win_info is None:
+                return {"content": [{"type": "text", "text": f"Window {wid} not found"}], "isError": True}
+            want_ax = bool(args.get("ax", True))
+            want_img = bool(args.get("image", True))
+            max_edge = max(384, min(1920, int(args.get("max_edge") or 1280)))
+            save_path = args.get("save_path")
+            crop = args.get("crop")
+            crop_rect = [int(v) for v in crop] if isinstance(crop, list) and len(crop) == 4 else None
+
+            bx, by, bw, bh = win_info.get("bounds") or [0, 0, 1280, 720]
+            coord_space = compute_coord_space([bx, by, bw, bh], max_edge)
+            need_capture = want_img or (isinstance(save_path, str) and save_path.strip())
+            clean_save = save_path.strip() if isinstance(save_path, str) and save_path.strip() else None
+            cap_result: list[Any] = [None, None]
+            cap_thread: threading.Thread | None = None
+            if need_capture and want_ax:
+                def _run_cap() -> None:
+                    try:
+                        cap_result[0] = capture_jpeg_and_digest(
+                            self.cua, wid, max_edge, crop=crop_rect, save_path=clean_save, target_coord_size=coord_space
+                        )
+                    except Exception as exc:
+                        cap_result[1] = exc
+
+                cap_thread = threading.Thread(target=_run_cap, daemon=True)
+                cap_thread.start()
+
+            entries = self._walk_and_cache(win_info) if want_ax else []
+            content: list[dict[str, Any]] = []
+            img_info = "image=skipped"
+            if need_capture:
+                try:
+                    if cap_thread is not None:
+                        cap_thread.join()
+                        if cap_result[1] is not None:
+                            raise cap_result[1]
+                        jpeg_bytes, iw, ih, src_kind, saved_path = cap_result[0]
+                    else:
+                        jpeg_bytes, iw, ih, src_kind, saved_path = capture_jpeg_and_digest(
+                            self.cua, wid, max_edge, crop=crop_rect, save_path=clean_save, target_coord_size=coord_space
+                        )
+                    if crop_rect is None:
+                        coord_space = (iw, ih)
+                    img_info = f"image={iw}x{ih} jpeg_bytes={len(jpeg_bytes)} src={src_kind}" + (f" saved={saved_path}" if saved_path else "")
+                    if want_img:
+                        content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
+                except Exception as exc:
+                    img_info = f"image=failed({exc})"
+
+            self.cache.set_coord_space(wid, coord_space)
+            title_obs = str(win_info.get("title") or "")[:64]
+            self.cache.set_last_title(wid, title_obs)
+            ms = (time.perf_counter() - t0) * 1000.0
+            header = f'wid={wid} app="{str(win_info.get("app") or "")}" title="{title_obs}" size={bw}x{bh} coord_space={coord_space[0]}x{coord_space[1]} ax_count={len(entries)} {img_info} latency_ms={ms:.1f}'
+            body = (header + "\n" + format_ax_lines(entries, win_size=(bw, bh), coord_space=coord_space)) if want_ax else header
+            content.insert(0, {"type": "text", "text": body})
+            return {"content": content, "isError": False}
+
+        if name == "cua_act":
+            wid = int(args.get("window_id") or 0)
+            if wid <= 0:
+                return {"content": [{"type": "text", "text": "Missing positive integer window_id"}], "isError": True}
+            win_info = self._find_window(self.cua.list_windows(), wid)
+            if win_info is None:
+                return {"content": [{"type": "text", "text": f"Window {wid} not found"}], "isError": True}
+            actions = args.get("actions")
+            if not isinstance(actions, list) or not actions:
+                return {"content": [{"type": "text", "text": "Missing non-empty actions array"}], "isError": True}
+
+            allow_activate = bool(args.get("allow_activate", True))
+            observe_after = bool(args.get("observe_after", True))
+            stop_on_error = bool(args.get("stop_on_error", True))
+            image_policy = str(args.get("image") or "auto").lower()
+            ax_mode = str(args.get("ax_mode") or "auto").lower()
+            last_action = actions[-1] if isinstance(actions[-1], dict) else {}
+            last_kind = str(last_action.get("type") or "").strip().lower()
+            if args.get("settle_ms") is not None:
+                settle_ms = max(0, min(5000, int(args["settle_ms"])))
+            elif (not observe_after) or (last_kind in {"wait_ms", "wait_text", "wait_gone", "wait_change"}):
+                settle_ms = 0
+            else:
+                settle_ms = 90
+            max_edge = max(384, min(1920, int(args.get("max_edge") or 1280)))
+            collage_path = args.get("collage_path")
+
+            prev_entries = self.cache.get_entries(wid)
+            prev_title = self.cache.get_last_title(wid)
+            logs, captures, ax_fresh = execute_batch(
+                self, win_info, actions, allow_activate=allow_activate, max_edge=max_edge, stop_on_error=stop_on_error
+            )
+            is_tab_guard = bool(logs and logs[0].get("tier") == "user_switched_tab")
+            if settle_ms > 0 and not is_tab_guard:
+                time.sleep(settle_ms / 1000.0)
+
+            win_after = self._find_window(self.cua.list_windows(), wid) or win_info
+            bx, by, bw, bh = win_after.get("bounds") or [0, 0, 1280, 720]
+            title_after = str(win_after.get("title") or "")[:64]
+            coord_space = compute_coord_space([bx, by, bw, bh], max_edge)
+            if observe_after and not is_tab_guard:
+                if settle_ms == 0 and ax_fresh:
+                    cached_after = self.cache.get_entries(wid)
+                    entries = cached_after if cached_after else self._walk_and_cache(win_after, preserve_ids=(prev_title == title_after))
+                else:
+                    entries = self._walk_and_cache(win_after, preserve_ids=bool(prev_title and prev_title == title_after))
+            else:
+                entries = []
+            non_visual_fail_tiers = {
+                "target_not_found",
+                "missing_query",
+                "missing_option",
+                "unknown_key",
+                "skipped_after_failure",
+                "user_switched_tab",
+                "yielded_user_active",
+                "aborted_user_active",
+            }
+            any_failed = any(not bool(item.get("ok")) for item in logs)
+            has_visual_failure = any(
+                (not bool(item.get("ok"))) and str(item.get("tier") or "") not in non_visual_fail_tiers
+                for item in logs
+            )
+            need_image = observe_after and not is_tab_guard and (
+                image_policy == "always" or (image_policy == "auto" and (len(entries) < 3 or has_visual_failure))
+            )
+
+            content = []
+            img_info = "image=omitted"
+            if need_image:
+                try:
+                    jpeg_bytes, iw, ih, src_kind, _ = capture_jpeg_and_digest(self.cua, wid, max_edge, target_coord_size=coord_space)
+                    coord_space = (iw, ih)
+                    img_info = f"image={iw}x{ih} src={src_kind}"
+                    content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
+                except Exception as exc:
+                    img_info = f"image=failed({exc})"
+
+            collage_info = ""
+            if isinstance(collage_path, str) and collage_path.strip() and captures:
+                col_img = compose_collage_image(captures, max_width=1536)
+                dest = Path(collage_path.strip()).expanduser().resolve()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.suffix.lower() == ".png":
+                    col_img.save(dest, format="PNG")
+                else:
+                    col_img.save(dest, format="JPEG", quality=85, optimize=True)
+                collage_info = f" collage_saved={dest} collage_size={col_img.width}x{col_img.height} tiles={len(captures)}"
+            elif captures:
+                collage_info = f" captures={len(captures)}"
+
+            if observe_after and not is_tab_guard:
+                self.cache.set_coord_space(wid, coord_space)
+                self.cache.set_last_title(wid, title_after)
+            ms = (time.perf_counter() - t0) * 1000.0
+
+            def _fmt_log(item: dict[str, Any]) -> str:
+                base = f'  - {item.get("type", "?")}: ok={item.get("ok", False)} tier={item.get("tier", "?")}'
+                det = item.get("detail")
+                return f"{base} ({det})" if det else base
+
+            logs_text = "\n".join(_fmt_log(item) for item in logs)
+            text_out = f'wid={wid} title="{title_after}" coord_space={coord_space[0]}x{coord_space[1]} executed={len(logs)} any_failed={any_failed} {img_info}{collage_info} latency_ms={ms:.1f}\n{logs_text}'
+            if is_tab_guard:
+                expected_tab = prev_title or ""
+                text_out += (
+                    f'\n--- TAB GUARD ---\nActive browser tab changed from "{expected_tab}" to "{title_after}". '
+                    "Yielded without sending input; re-observe or open a dedicated browser window (new_window: true)."
+                )
+            elif observe_after:
+                diff_body: str | None = None
+                if ax_mode == "diff" or (ax_mode == "auto" and prev_entries and prev_title == title_after and not any_failed):
+                    diff_body = format_ax_diff(prev_entries, entries, win_size=(bw, bh), coord_space=coord_space)
+                if diff_body is not None:
+                    text_out += "\n" + diff_body
+                else:
+                    text_out += f"\n--- AX ({len(entries)}) ---\n" + format_ax_lines(entries, win_size=(bw, bh), coord_space=coord_space)
+            content.insert(0, {"type": "text", "text": text_out})
+            return {"content": content, "isError": False}
+
+        if name == "cua_close_stream":
+            wid_raw = args.get("window_id")
+            wid = int(wid_raw) if wid_raw is not None else None
+            self.cache.clear(wid)
+            self.uia.clear(wid)
+            if self.overlay is not None:
+                self.overlay.hide_now()
+            if wid is None:
+                self.uia_enablement.reset(None)
+                self.focus_guard.disarm()
+                self.uia.close()
+            return {"content": [{"type": "text", "text": f'closed window_id={str(wid) if wid is not None else "ALL"}'}], "isError": False}
+
+        return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
+
+    def close(self) -> None:
+        self.focus_guard.disarm()
+        self.cache.clear(None)
+        self.uia_enablement.reset(None)
+        self.uia.close()
+        if self.overlay is not None:
+            self.overlay.close()
+
+
+def _write_jsonrpc(out_stream: Any, payload: dict[str, Any], content_length_mode: bool) -> None:
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if content_length_mode:
+        out_stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    else:
+        out_stream.write(raw + b"\n")
+    out_stream.flush()
+
+
+def _process_rpc_message(server: CuaWindowsServer, msg_bytes: bytes, out_stream: Any, content_length_mode: bool) -> None:
+    try:
+        msg = json.loads(msg_bytes.decode("utf-8"))
+    except Exception:
+        return
+    if not isinstance(msg, dict) or "id" not in msg:
+        return
+    req_id = msg["id"]
+    method = str(msg.get("method") or "")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "initialize":
+        req_ver = str(params.get("protocolVersion") or "2024-11-05")
+        supported = req_ver if req_ver in {"2025-03-26", "2024-11-05"} else "2024-11-05"
+        _write_jsonrpc(
+            out_stream,
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": supported,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                },
+            },
+            content_length_mode,
+        )
+    elif method == "ping":
+        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "result": {}}, content_length_mode)
+    elif method == "tools/list":
+        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SCHEMA}}, content_length_mode)
+    elif method == "tools/call":
+        try:
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            result = server.handle_tool_call(tool_name, tool_args)
+        except Exception as exc:
+            result = {"content": [{"type": "text", "text": f"Tool error: {exc}"}], "isError": True}
+        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "result": result}, content_length_mode)
+    else:
+        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}, content_length_mode)
+
+
+def serve_stdio(server: CuaWindowsServer, in_stream: Any = None, out_stream: Any = None) -> None:
+    reader = in_stream if in_stream is not None else sys.stdin.buffer
+    writer = out_stream if out_stream is not None else sys.stdout.buffer
+    try:
+        while True:
+            first_line = reader.readline()
+            if not first_line:
+                break
+            stripped = first_line.strip()
+            if not stripped:
+                continue
+            if not stripped.startswith((b"{", b"[")):
+                length = 0
+                header_line = stripped
+                while True:
+                    if header_line.lower().startswith(b"content-length:"):
+                        try:
+                            length = int(header_line.split(b":", 1)[1].strip())
+                        except ValueError:
+                            length = 0
+                    next_hdr = reader.readline()
+                    if not next_hdr or next_hdr in {b"\r\n", b"\n"}:
+                        break
+                    header_line = next_hdr.strip()
+                if length <= 0:
+                    continue
+                body = reader.read(length)
+                if len(body) < length:
+                    break
+                _process_rpc_message(server, body, writer, content_length_mode=True)
+            else:
+                _process_rpc_message(server, stripped, writer, content_length_mode=False)
+    finally:
+        server.close()
+
+
+def self_check() -> dict[str, Any]:
+    engine_path = None
+    engine_ok = False
+    dpi_v2 = False
+    desktop_ok = False
+    win_count = 0
+    cua_mod = None
+    try:
+        engine_path = str(resolve_window_cua_path())
+        cua_mod = load_window_cua(Path(engine_path))
+        engine_ok = True
+        if is_live_win32():
+            dpi_v2 = bool(cua_mod.enable_windows_dpi_awareness())
+            cua_mod.attach_interactive_desktop()
+            desktop_ok = bool(cua_mod.current_desktop_name())
+            win_count = len(cua_mod.list_windows())
+    except Exception:
+        engine_ok = False
+    uia_supported = PersistentUIAWorker.is_supported()
+    uia_alive = False
+    if uia_supported:
+        probe = PersistentUIAWorker(timeout_s=5.0)
+        try:
+            uia_alive = probe.ping()
+        finally:
+            probe.close()
+    oleacc_ok = bool(is_live_win32() and hasattr(getattr(ctypes.windll, "oleacc", None), "AccessibleObjectFromWindow"))
+    printwin_ok = bool(is_live_win32() and hasattr(ctypes.windll.user32, "PrintWindow"))
+    sendinput_ok = bool(is_live_win32() and hasattr(ctypes.windll.user32, "SendInput"))
+    overlay_ok = WinVirtualCursorOverlay().enabled
+    return {
+        "server": SERVER_NAME,
+        "version": SERVER_VERSION,
+        "platform": sys.platform,
+        "pillow": True,
+        "window_cua_loaded": engine_ok,
+        "window_cua_path": engine_path,
+        "uia_worker_supported": uia_supported,
+        "uia_worker_alive": uia_alive,
+        "dpi_aware_v2": dpi_v2,
+        "interactive_desktop": desktop_ok,
+        "oleacc_available": oleacc_ok,
+        "printwindow_available": printwin_ok,
+        "sendinput_available": sendinput_ok,
+        "overlay_available": overlay_ok,
+        "windows_count": win_count,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--version" in args:
+        print(f"{SERVER_NAME} {SERVER_VERSION} (windows-python)")
+        return 0
+    if "--self-check" in args:
+        print(json.dumps(self_check(), indent=2))
+        return 0
+    if "--cli" in args:
+        idx = args.index("--cli")
+        if idx + 1 >= len(args):
+            print('Usage: --cli \'{"tool":"cua_windows","args":{}}\'', file=sys.stderr)
+            return 2
+        payload = json.loads(args[idx + 1])
+        srv = CuaWindowsServer()
+        try:
+            print(json.dumps(srv.handle_tool_call(str(payload["tool"]), payload.get("args") or {}), indent=2))
+            return 0
+        finally:
+            srv.close()
+    serve_stdio(CuaWindowsServer())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

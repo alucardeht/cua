@@ -1,0 +1,6 @@
+interface:
+  display_name: "Computer Use"
+  short_description: "Non-intrusive background window capture and chained desktop control"
+  default_prompt: "Use $computer-use to inspect and operate the authorized desktop window in the background without stealing focus, chaining actions and returning only keyframe evidence."
+policy:
+  allow_implicit_invocation: true
