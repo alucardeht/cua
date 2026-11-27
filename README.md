@@ -1,6 +1,8 @@
 # Desktop Computer Use (`cua`)
 
-Local, zero-third-party-dependency desktop Computer Use MCP server + cross-platform CLI + Agent Skill for operating macOS, Windows, and Linux desktop applications, simulators, and already-open browsers in the background with minimal focus and cursor disruption.
+By [Julio Lena](https://quietmage.com) · [@JulioLena](https://x.com/JulioLena)
+
+Local desktop Computer Use MCP server + cross-platform CLI + Agent Skill (zero-dependency native Swift on macOS; lightweight Python stdlib + `Pillow` on Windows and Linux) for operating desktop applications, simulators, and already-open browsers in the background with minimal focus and cursor disruption.
 
 > **Status & Maintenance Notice (Read First)**
 >
@@ -178,12 +180,20 @@ Use the MCP server for interactive observe/act loops. Use `window_cua.py` for H.
 
 ## Future Maintenance & Patch Guide (For Agents Updating This Later)
 
-Everything runs locally with **zero external APIs or third-party packages** (only Python's standard library + `Pillow`, plus native OS frameworks).
+Everything runs locally with **zero external APIs** (zero dependencies for the native macOS Swift binary; Python's standard library + `Pillow` plus native OS frameworks on Windows and Linux).
 
 - **Windows (`windows/` + `window_cua.py`):** Uses exclusively public, documented Win32, DWM, GDI, and .NET UI Automation APIs (`PrintWindow`, `SendInput`, `PostMessageW`, `AttachThreadInput`, `DwmGetWindowAttribute`, `SetWindowDisplayAffinity`, `UIAutomationClient`). Unlikely to break across Windows updates; note that modern Chromium/Gecko renderers on Windows may ignore unfocused `WM_CHAR`/`WM_KEYDOWN` when not using UIA `ValuePattern`, in which case `allow_activate: true` or a future opt-in CDP/WebDriver BiDi bridge can be added.
 - **macOS (`macos/cua_macos.swift`):** Uses public frameworks (`ScreenCaptureKit`, `ApplicationServices` `AXUIElement`, `CoreGraphics`, `AppKit`, `QuartzCore`) **plus** an optional runtime-loaded bridge (`SkyLightBridge` at the top of `macos/cua_macos.swift`) into Apple's private `/System/Library/PrivateFrameworks/SkyLight.framework` and `_AXUIElementGetWindow` so Tier 3 can deliver background clicks and keystrokes to occluded windows without stealing focus.
   - Because every private symbol is resolved dynamically via `dlopen`/`dlsym`, if a future macOS version renames or restricts a symbol, the binary still compiles and falls back to public APIs (`ScreenCaptureKit`, `AXUIElement`, `CGEvent.postToPid`, `/usr/sbin/screencapture`, Tier 4 HID-idle-gated assist).
   - If background focus or keyboard delivery stops working on a future macOS release, inspect `SkyLightBridge` (lines 1–330 of `macos/cua_macos.swift`): specifically `focusRecord`/`makeKeyWindowRecord` (`SLPSPostEventRecordTo`), `SLSEventAuthenticationMessage` + `extractEventRecord` `CGEvent` struct offsets, `isWindowLocationLocal` (`CGEventSetWindowLocation` coordinate convention), and private `CGEvent` integer fields `40`, `51`, `58`, `91`, `92`.
+
+---
+
+## Author
+
+Built by **Julio Lena**. I also build indie games, apps, and write technical books on solo software and game development at [quietmage.com](https://quietmage.com).
+
+Updates and technical notes on [X (@JulioLena)](https://x.com/JulioLena) and [LinkedIn](https://www.linkedin.com/in/julio-lena-dev/).
 
 ---
 
