@@ -847,6 +847,41 @@ class WindowCuaTests(unittest.TestCase):
             matched = window_cua._select_file_windows(50, str(sample_pdf))
         self.assertEqual(matched["dialog_window_id"], 700)
 
+        # Ensure Edit inside ComboBoxEx32 (1148) wins over an earlier SearchEditBox Edit in dialog enumeration
+        class FakeModernDialogUser32(FakeDialogUser32):
+            def GetDlgItem(self, _hwnd, item_id):
+                return 801 if item_id == 1148 else (802 if item_id == 1 else 0)
+
+            def EnumChildWindows(self, parent_hwnd, cb, _lparam):
+                pid = int(getattr(parent_hwnd, "value", parent_hwnd) or 0)
+                if pid == 801:
+                    cb(ctypes.wintypes.HWND(805), 0)  # real Edit inside ComboBoxEx32 (1148)
+                else:
+                    cb(ctypes.wintypes.HWND(803), 0)  # unrelated SearchEditBox Edit first
+                    cb(ctypes.wintypes.HWND(805), 0)
+                    cb(ctypes.wintypes.HWND(802), 0)
+                return True
+
+            def GetClassNameW(self, hwnd, buf, _max_len):
+                wid = int(getattr(hwnd, "value", hwnd) or 0)
+                cls_map = {700: "#32770", 801: "ComboBoxEx32", 802: "Button", 803: "Edit", 805: "Edit"}
+                buf.value = cls_map.get(wid, "")
+                return len(buf.value)
+
+            def GetDlgCtrlID(self, hwnd):
+                wid = int(getattr(hwnd, "value", hwnd) or 0)
+                return {801: 1148, 802: 1, 803: 9999, 805: 1001}.get(wid, 0)
+
+        with (
+            patch.object(window_cua, "attach_interactive_desktop"),
+            patch.object(window_cua.time, "sleep"),
+            patch.object(window_cua.ctypes, "windll", create=True) as wdll,
+        ):
+            wdll.user32 = FakeModernDialogUser32(dialog_pid=1000, owner_hwnd=50)
+            modern = window_cua._select_file_windows(50, str(sample_pdf))
+        self.assertEqual(modern["edit_hwnd"], 805)
+        self.assertEqual(modern["ok_hwnd"], 802)
+
     def test_windows_dwm_bounds_mousewheel_screen_coords_drag_button_click_and_unknown_keys(self):
         posted = []
 

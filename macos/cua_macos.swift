@@ -994,7 +994,7 @@ private final class AXEnablementCache: @unchecked Sendable {
 
     /// Returns `true` if enablement was freshly applied and the PID is not yet verified ready.
     @discardableResult
-    func applyIfNeeded(pid: Int32, appElem: AXUIElement) -> Bool {
+    func applyIfNeeded(pid: Int32, appElem: AXUIElement, appName: String = "") -> Bool {
         let stamp = processStartStamp(pid)
         lock.lock()
         let already = stamp != nil && enabledByPid[pid].map { $0.sec == stamp!.sec && $0.usec == stamp!.usec } == true
@@ -1002,9 +1002,14 @@ private final class AXEnablementCache: @unchecked Sendable {
         if already {
             return false
         }
-        // Start with AXManualAccessibility only: avoids Chromium/Blink AXMode::kComplete (kInlineTextBoxes)
-        // renderer CHECK crashes on heavy SPAs; AXEnhancedUserInterface is applied only if the tree stays empty.
+        // Start with AXManualAccessibility only on Chromium/Electron to avoid Blink AXMode::kComplete
+        // (kInlineTextBoxes) renderer CHECK crashes; Gecko (Firefox/Zen) ignores AXManualAccessibility
+        // and requires AXEnhancedUserInterface to expose its web DOM.
         _ = AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let lowApp = appName.lowercased()
+        if lowApp.contains("firefox") || lowApp.contains("zen") {
+            _ = AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
         return true
     }
 
@@ -1758,7 +1763,8 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
     guard AXIsProcessTrusted() else { return [] }
     let appElem = AXUIElementCreateApplication(winInfo.pid)
     AXUIElementSetMessagingTimeout(appElem, 1.5)
-    let freshlyEnabled = AXEnablementCache.shared.applyIfNeeded(pid: winInfo.pid, appElem: appElem)
+    let freshlyEnabled = AXEnablementCache.shared.applyIfNeeded(pid: winInfo.pid, appElem: appElem, appName: winInfo.appName)
+    let isKnownBrowser = knownBrowserAppNames.contains(winInfo.appName)
 
     let targetWin = pickTargetAXWindow(appElem: appElem, winInfo: winInfo)
     if let tw = targetWin {
@@ -1874,7 +1880,8 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
     flushPendingWebUpdates(appElem: appElem, winInfo: winInfo)
     runPass1()
 
-    if freshlyEnabled && webAreas.isEmpty && tabEntries.isEmpty && chromeControlEntries.count <= 8 {
+    let browserNeedsWebArea = isKnownBrowser && webAreas.isEmpty
+    if freshlyEnabled && (browserNeedsWebArea || (webAreas.isEmpty && tabEntries.isEmpty && chromeControlEntries.count <= 8)) {
         let start = Date()
         let deadline = start.addingTimeInterval(0.65)
         var reapplied = false
@@ -1887,7 +1894,7 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
             }
             flushPendingWebUpdates(appElem: appElem, winInfo: winInfo)
             runPass1()
-            if !webAreas.isEmpty || !tabEntries.isEmpty || chromeControlEntries.count > 8 {
+            if !webAreas.isEmpty || (!isKnownBrowser && (!tabEntries.isEmpty || chromeControlEntries.count > 8)) {
                 break
             }
         }
@@ -2122,7 +2129,7 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
     if let dw = deepestWebArea {
         AXCache.shared.setLastWebArea(windowID: winInfo.windowID, element: dw)
     }
-    if numbered.count > 4 || !webAreas.isEmpty {
+    if (!isKnownBrowser && numbered.count > 4) || !webAreas.isEmpty {
         AXEnablementCache.shared.markReady(pid: winInfo.pid)
     }
     return numbered
@@ -3779,23 +3786,49 @@ private func skyLightBackgroundClick(
     return manageFocus ? withBackgroundWindowFocus(winInfo: winInfo, perform) : perform()
 }
 
+private func buildStrokeSamples(points: [CGPoint], stepsPerSegment: Int, linear: Bool, maxTotalSteps: Int = 240) -> [CGPoint] {
+    guard points.count >= 2 else { return [] }
+    let segCount = points.count - 1
+    let perSeg = max(1, min(40, min(stepsPerSegment, max(1, maxTotalSteps / segCount))))
+    var out: [CGPoint] = []
+    out.reserveCapacity(segCount * perSeg)
+    for segIdx in 0..<segCount {
+        let a = points[segIdx]
+        let b = points[segIdx + 1]
+        for s in 1...perSeg {
+            let u = Double(s) / Double(perSeg)
+            let t: CGFloat = (linear || segCount > 1)
+                ? CGFloat(u)
+                : CGFloat(10.0 * u * u * u - 15.0 * u * u * u * u + 6.0 * u * u * u * u * u)
+            out.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+        }
+    }
+    return out
+}
+
 private func skyLightBackgroundDrag(
     winInfo: WinInfo,
-    fromRel: CGPoint,
-    toRel: CGPoint,
+    pointsRel: [CGPoint],
     button: String = "left",
     modifiers: CGEventFlags = [],
-    steps: Int = 10,
+    stepsPerSegment: Int = 10,
+    linear: Bool = false,
     manageFocus: Bool = true,
+    sendPrimer: Bool = true,
     onStep: ((CGPoint) -> Void)? = nil
 ) -> Bool {
-    guard let src = CGEventSource(stateID: .hidSystemState) else { return false }
-    let stepCount = max(1, min(40, steps))
+    guard pointsRel.count >= 2, let src = CGEventSource(stateID: .hidSystemState) else { return false }
+    let samplesRel = buildStrokeSamples(points: pointsRel, stepsPerSegment: stepsPerSegment, linear: linear)
+    guard !samplesRel.isEmpty else { return false }
+    let fromRel = pointsRel[0]
+    let toRel = pointsRel[pointsRel.count - 1]
     let p0 = CGPoint(x: winInfo.bounds.origin.x + fromRel.x, y: winInfo.bounds.origin.y + fromRel.y)
     let p1 = CGPoint(x: winInfo.bounds.origin.x + toRel.x, y: winInfo.bounds.origin.y + toRel.y)
     let offScreen = offScreenPrimerPoint()
     let groupID = Int64(DispatchTime.now().uptimeNanoseconds & 0x7FFF_FFFF)
     let spec = mouseButtonParams(button)
+    let isMultiPoint = pointsRel.count > 2 || samplesRel.count > 20
+    let stepDelayUs: useconds_t = isMultiPoint ? 6_000 : 12_000
 
     func stampedLoc(abs: CGPoint, rel: CGPoint) -> CGPoint {
         SkyLightBridge.shared.isWindowLocationLocal ? rel : abs
@@ -3806,19 +3839,21 @@ private func skyLightBackgroundDrag(
             moveEv.timestamp = mach_absolute_time()
             stampWindowEvent(moveEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc(abs: p0, rel: fromRel), phase: 2, clickState: 0, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
             SkyLightBridge.shared.postEventToPid(moveEv, pid: winInfo.pid, attachAuthMessage: false)
-            usleep(12_000)
+            usleep(sendPrimer ? 12_000 : 6_000)
         }
-        if let pDown = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: offScreen, mouseButton: .left),
-           let pUp = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: offScreen, mouseButton: .left) {
-            let pts = mach_absolute_time()
-            pDown.timestamp = pts
-            pUp.timestamp = pts + 1_000
-            stampWindowEvent(pDown, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: offScreen, phase: 1, clickState: 1, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
-            stampWindowEvent(pUp, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: offScreen, phase: 2, clickState: 1, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
-            SkyLightBridge.shared.postEventToPid(pDown, pid: winInfo.pid, attachAuthMessage: false)
-            usleep(2_000)
-            SkyLightBridge.shared.postEventToPid(pUp, pid: winInfo.pid, attachAuthMessage: false)
-            usleep(70_000)
+        if spec.btn == .left && sendPrimer {
+            if let pDown = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: offScreen, mouseButton: .left),
+               let pUp = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: offScreen, mouseButton: .left) {
+                let pts = mach_absolute_time()
+                pDown.timestamp = pts
+                pUp.timestamp = pts + 1_000
+                stampWindowEvent(pDown, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: offScreen, phase: 1, clickState: 1, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
+                stampWindowEvent(pUp, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: offScreen, phase: 2, clickState: 1, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
+                SkyLightBridge.shared.postEventToPid(pDown, pid: winInfo.pid, attachAuthMessage: false)
+                usleep(2_000)
+                SkyLightBridge.shared.postEventToPid(pUp, pid: winInfo.pid, attachAuthMessage: false)
+                usleep(70_000)
+            }
         }
         guard let downEv = CGEvent(mouseEventSource: src, mouseType: spec.down, mouseCursorPosition: p0, mouseButton: spec.btn) else {
             return false
@@ -3826,20 +3861,24 @@ private func skyLightBackgroundDrag(
         downEv.timestamp = mach_absolute_time()
         stampWindowEvent(downEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc(abs: p0, rel: fromRel), phase: 3, clickState: 1, buttonNumber: spec.btnNum, subtype: 0, clickGroupID: groupID, flags: modifiers)
         SkyLightBridge.shared.postEventToPid(downEv, pid: winInfo.pid, attachAuthMessage: false)
-        usleep(25_000)
+        usleep(isMultiPoint ? 15_000 : 25_000)
 
-        for s in 1...stepCount {
-            let u = Double(s) / Double(stepCount)
-            let eased = CGFloat(10.0 * u * u * u - 15.0 * u * u * u * u + 6.0 * u * u * u * u * u)
-            let relPt = CGPoint(x: fromRel.x + (toRel.x - fromRel.x) * eased, y: fromRel.y + (toRel.y - fromRel.y) * eased)
-            let absPt = CGPoint(x: p0.x + (p1.x - p0.x) * eased, y: p0.y + (p1.y - p0.y) * eased)
+        var prevAbs = p0
+        let lastIdx = samplesRel.count - 1
+        for (idx, relPt) in samplesRel.enumerated() {
+            let absPt = CGPoint(x: winInfo.bounds.origin.x + relPt.x, y: winInfo.bounds.origin.y + relPt.y)
+            let dx = Int64((absPt.x - prevAbs.x).rounded())
+            let dy = Int64((absPt.y - prevAbs.y).rounded())
+            prevAbs = absPt
             onStep?(absPt)
             if let dragEv = CGEvent(mouseEventSource: src, mouseType: spec.dragged, mouseCursorPosition: absPt, mouseButton: spec.btn) {
                 dragEv.timestamp = mach_absolute_time()
                 stampWindowEvent(dragEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc(abs: absPt, rel: relPt), phase: 3, clickState: 1, buttonNumber: spec.btnNum, subtype: 0, clickGroupID: groupID, flags: modifiers)
+                dragEv.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                dragEv.setIntegerValueField(.mouseEventDeltaY, value: dy)
                 SkyLightBridge.shared.postEventToPid(dragEv, pid: winInfo.pid, attachAuthMessage: false)
             }
-            usleep(s == stepCount ? 40_000 : 12_000)
+            usleep(idx == lastIdx ? (isMultiPoint ? 22_000 : 40_000) : stepDelayUs)
         }
 
         guard let upEv = CGEvent(mouseEventSource: src, mouseType: spec.up, mouseCursorPosition: p1, mouseButton: spec.btn) else {
@@ -3848,7 +3887,7 @@ private func skyLightBackgroundDrag(
         upEv.timestamp = mach_absolute_time()
         stampWindowEvent(upEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc(abs: p1, rel: toRel), phase: 3, clickState: 1, buttonNumber: spec.btnNum, subtype: 0, clickGroupID: groupID, flags: modifiers)
         SkyLightBridge.shared.postEventToPid(upEv, pid: winInfo.pid, attachAuthMessage: false)
-        usleep(30_000)
+        usleep(isMultiPoint ? 18_000 : 30_000)
         return true
     }
 
@@ -3906,7 +3945,7 @@ private func stampKeyboardWindowFields(_ ev: CGEvent, pid: Int32, windowID: Int)
     }
 }
 
-private func postKeyChordBackground(winInfo: WinInfo, spec: String, globalHID: Bool = false, manageFocus: Bool = true) -> Bool {
+private func postKeyChordBackground(winInfo: WinInfo, spec: String, globalHID: Bool = false, manageFocus: Bool = true, holdMs: Int = 0) -> Bool {
     guard let resolved = resolveKeySpec(spec) else {
         return false
     }
@@ -3924,10 +3963,13 @@ private func postKeyChordBackground(winInfo: WinInfo, spec: String, globalHID: B
     // Omit Command on keyUp so non-frontmost Catalyst/AppKit apps do not latch Cmd+key repeats
     down.flags = extraFlags
     up.flags = extraFlags.subtracting(.maskCommand)
+    let clampedHoldMs = max(0, min(3000, holdMs))
+    let holdUs: useconds_t = clampedHoldMs > 0 ? useconds_t(clampedHoldMs * 1000) : 8_000
 
     if globalHID {
         down.post(tap: .cghidEventTap)
-        usleep(8_000)
+        usleep(holdUs)
+        up.timestamp = mach_absolute_time()
         up.post(tap: .cghidEventTap)
         return true
     }
@@ -3938,7 +3980,8 @@ private func postKeyChordBackground(winInfo: WinInfo, spec: String, globalHID: B
         stampKeyboardWindowFields(down, pid: winInfo.pid, windowID: winInfo.windowID)
         stampKeyboardWindowFields(up, pid: winInfo.pid, windowID: winInfo.windowID)
         SkyLightBridge.shared.postEventToPid(down, pid: winInfo.pid, attachAuthMessage: attachAuth)
-        usleep(8_000)
+        usleep(holdUs)
+        up.timestamp = mach_absolute_time()
         SkyLightBridge.shared.postEventToPid(up, pid: winInfo.pid, attachAuthMessage: attachAuth)
         return true
     }
@@ -3990,7 +4033,8 @@ private func postUnicodeTextBackground(
     text: String,
     globalHID: Bool = false,
     chunkUnits: Int? = nil,
-    interChunkUs: useconds_t? = nil
+    interChunkUs: useconds_t? = nil,
+    shiftEnterNewlines: Bool = false
 ) -> Bool {
     guard !text.isEmpty else { return true }
     guard let src = CGEventSource(stateID: .hidSystemState) else { return false }
@@ -4004,11 +4048,15 @@ private func postUnicodeTextBackground(
         let down: CGEvent?
         let up: CGEvent?
         let isControl: Bool
+        var evFlags: CGEventFlags = []
         switch chunk {
         case .control(let vKey):
             down = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: true)
             up = CGEvent(keyboardEventSource: src, virtualKey: vKey, keyDown: false)
             isControl = true
+            if vKey == 36 && shiftEnterNewlines {
+                evFlags = .maskShift
+            }
         case .text(var units):
             down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true)
             up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
@@ -4019,8 +4067,8 @@ private func postUnicodeTextBackground(
         let ts = mach_absolute_time()
         dEv.timestamp = ts
         uEv.timestamp = ts + 500
-        dEv.flags = []
-        uEv.flags = []
+        dEv.flags = evFlags
+        uEv.flags = evFlags
         if globalHID {
             dEv.post(tap: .cghidEventTap)
             usleep(holdUs)
@@ -4037,7 +4085,7 @@ private func postUnicodeTextBackground(
     return true
 }
 
-private func postMouseEventHID(type: CGEventType, button: CGMouseButton, absPoint: CGPoint, clickState: Int64 = 1, flags: CGEventFlags = []) -> Bool {
+private func postMouseEventHID(type: CGEventType, button: CGMouseButton, absPoint: CGPoint, clickState: Int64 = 1, flags: CGEventFlags = [], deltaX: Int64 = 0, deltaY: Int64 = 0) -> Bool {
     guard let src = CGEventSource(stateID: .hidSystemState),
           let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: absPoint, mouseButton: button) else {
         return false
@@ -4046,6 +4094,12 @@ private func postMouseEventHID(type: CGEventType, button: CGMouseButton, absPoin
     ev.flags = flags
     if clickState > 1 {
         ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+    }
+    if deltaX != 0 {
+        ev.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
+    }
+    if deltaY != 0 {
+        ev.setIntegerValueField(.mouseEventDeltaY, value: deltaY)
     }
     ev.post(tap: .cghidEventTap)
     return true
@@ -4696,7 +4750,9 @@ private func detectUserSwitchedTab(winInfo: WinInfo, prevEntries: [AXElemEntry],
     }
     if firstKind == "key" {
         let lk = ((mutStep["value"] as? String) ?? (mutStep["key"] as? String) ?? "").lowercased()
-        if lk.contains("cmd+t") || lk.contains("cmd+w") || lk.contains("cmd+l") || lk.contains("cmd+n") {
+        if lk.contains("cmd+t") || lk.contains("cmd+w") || lk.contains("cmd+l") || lk.contains("cmd+n")
+            || lk.contains("ctrl+tab") || lk.contains("cmd+shift+[") || lk.contains("cmd+shift+]")
+            || lk.contains("cmd+opt+left") || lk.contains("cmd+opt+right") || lk.contains("cmd+alt+left") || lk.contains("cmd+alt+right") {
             return nil
         }
     }
@@ -4720,7 +4776,7 @@ private func detectUserSwitchedTab(winInfo: WinInfo, prevEntries: [AXElemEntry],
     return nil
 }
 
-private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], allowActivate: Bool, maxEdge: Int, stopOnError: Bool = true) -> (logs: [[String: Any]], captures: [(CGImage, String)], axFresh: Bool) {
+private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], allowActivate: Bool, maxEdge: Int, stopOnError: Bool = true) -> (logs: [[String: Any]], captures: [(CGImage, String)], axFresh: Bool, hadCanvasDraw: Bool) {
     let tabGuardPrevEntries = AXCache.shared.getEntries(windowID: winInfo.windowID)
     let tabGuardPrevTitle = AXCache.shared.getLastTitle(windowID: winInfo.windowID)
     if let blockedKind = detectUserSwitchedTab(winInfo: winInfo, prevEntries: tabGuardPrevEntries, prevTitle: tabGuardPrevTitle, actions: actions) {
@@ -4731,7 +4787,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                 guardLogs.append(["type": remKind, "ok": false, "tier": "skipped_after_failure"])
             }
         }
-        return (guardLogs, [], false)
+        return (guardLogs, [], false, false)
     }
 
     if AXCache.shared.getEntries(windowID: winInfo.windowID).isEmpty {
@@ -4744,6 +4800,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
     var captures: [(CGImage, String)] = []
     var cacheDirty = false
     var axFresh = false
+    var hadCanvasDraw = false
 
     // Batch-level focus lease & Chromium (-1,-1) primer state so multi-step forms/modals avoid per-step focus churn
     var batchFocusActive = false
@@ -4937,6 +4994,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
         if kind == "key" {
             let keySpec = step["value"] as? String ?? (step["key"] as? String ?? "")
             let explicitFG = step["foreground"] as? Bool ?? false
+            let holdMs = max(0, min(3000, (step["hold_ms"] as? NSNumber)?.intValue ?? 0))
             let lowerKey = keySpec.lowercased()
             let isCmdShortcut = lowerKey.contains("cmd+") || lowerKey.contains("command+") || lowerKey.contains("meta+")
             if resolveKeySpec(keySpec) == nil {
@@ -4951,7 +5009,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             if explicitFG && allowActivate {
                 releaseBatchFocus()
                 let res = runTier4ForegroundAssist(winInfo: winInfo) {
-                    postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: true, manageFocus: false)
+                    postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: true, manageFocus: false, holdMs: holdMs)
                 }
                 ok = res.ok
                 tier = res.userActiveAborted ? "aborted_user_active" : "tier4_foreground"
@@ -4960,11 +5018,11 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                     ok = false
                     tier = "yielded_user_active"
                 } else {
-                    ok = postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: false, manageFocus: false)
+                    ok = postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: false, manageFocus: false, holdMs: holdMs)
                     if !ok && allowActivate {
                         releaseBatchFocus()
                         let res = runTier4ForegroundAssist(winInfo: winInfo) {
-                            postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: true, manageFocus: false)
+                            postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: true, manageFocus: false, holdMs: holdMs)
                         }
                         ok = res.ok
                         tier = res.userActiveAborted ? "aborted_user_active" : "tier4_foreground"
@@ -5073,10 +5131,27 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                         }
                     }
                 }
+                // Sandboxed macOS apps (Safari, Preview, TextEdit) may host NSOpenPanel in the XPC panel service
+                if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+                    for raw in list {
+                        let owner = (raw[kCGWindowOwnerName as String] as? String ?? "").lowercased()
+                        if owner.contains("openandsavepanelservice") {
+                            let alpha = raw[kCGWindowAlpha as String] as? Double ?? 1.0
+                            if alpha > 0.01,
+                               let bDict = raw[kCGWindowBounds as String] as? [String: Any],
+                               let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary),
+                               rect.width >= 200, rect.height >= 120 {
+                                return true
+                            }
+                        }
+                    }
+                }
                 return false
             }
 
-            if matched != nil || (relX != nil && relY != nil) {
+            let hadTrigger = (matched != nil || (relX != nil && relY != nil))
+            var sheetDetected = hasOpenFileSheet()
+            if hadTrigger {
                 var trigClicked = false
                 if let m = matched, getMatchedActions().contains("AXPress") {
                     if let rx = relX, let ry = relY {
@@ -5100,17 +5175,30 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                 let sheetDeadline = Date().addingTimeInterval(2.5)
                 usleep(280_000)
                 while Date() < sheetDeadline {
-                    if hasOpenFileSheet() { break }
+                    if hasOpenFileSheet() {
+                        sheetDetected = true
+                        break
+                    }
                     usleep(90_000)
+                }
+                if !sheetDetected {
+                    releaseSamePidMicroLeaseIfNeeded()
+                    if !appendStepLog(["type": "select_file", "path": absPath, "ok": false, "tier": "dialog_not_opened"], stepIndex: stepIdx) { break }
+                    continue
                 }
             }
 
             releaseBatchFocus()
+            var dialogClosedAfter = !sheetDetected
             let res = runTier4ForegroundAssist(winInfo: winInfo) {
                 guard postKeyChordBackground(winInfo: winInfo, spec: "cmd+shift+g", globalHID: true, manageFocus: false) else {
                     return false
                 }
                 usleep(320_000)
+                _ = postKeyChordBackground(winInfo: winInfo, spec: "cmd+a", globalHID: true, manageFocus: false)
+                usleep(40_000)
+                _ = postKeyChordBackground(winInfo: winInfo, spec: "delete", globalHID: true, manageFocus: false)
+                usleep(40_000)
                 guard postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: absPath, globalHID: true, chunkUnits: 16, interChunkUs: 3_000) else {
                     return false
                 }
@@ -5118,15 +5206,41 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                 guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
                     return false
                 }
-                usleep(380_000)
+                usleep(480_000)
                 guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
                     return false
                 }
-                usleep(320_000)
+                if sheetDetected {
+                    let closeDeadline = Date().addingTimeInterval(1.4)
+                    var retriedConfirm = false
+                    let retryAt = Date().addingTimeInterval(0.55)
+                    while Date() < closeDeadline {
+                        usleep(90_000)
+                        if !hasOpenFileSheet() {
+                            dialogClosedAfter = true
+                            break
+                        }
+                        if !retriedConfirm && Date() >= retryAt {
+                            retriedConfirm = true
+                            _ = postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false)
+                        }
+                    }
+                } else {
+                    usleep(320_000)
+                }
                 return true
             }
-            let sfOk = res.ok
-            let sfTier = res.userActiveAborted ? "aborted_user_active" : (res.ok ? "tier4_select_file" : "tier4_select_file_failed")
+            let sfOk = res.ok && (!sheetDetected || dialogClosedAfter)
+            let sfTier: String
+            if res.userActiveAborted {
+                sfTier = "aborted_user_active"
+            } else if !res.ok {
+                sfTier = "tier4_select_file_failed"
+            } else if sheetDetected && !dialogClosedAfter {
+                sfTier = "select_file_dialog_still_open"
+            } else {
+                sfTier = sheetDetected ? "tier4_select_file_verified" : "tier4_select_file"
+            }
             if sfOk { cacheDirty = true }
             if !appendStepLog(["type": "select_file", "path": absPath, "ok": sfOk, "tier": sfTier], stepIndex: stepIdx) { break }
             continue
@@ -5402,6 +5516,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             let modifiers = parseModifiersFromStep(step)
             let hasModifiers = !modifiers.isEmpty
             let isVisualCanvas = AXCache.shared.getEntries(windowID: winInfo.windowID).count < 3
+            let isCoordinateCanvasClick = isVisualCanvas || (matched == nil && hasExplicitCoords)
             var ok = false
             var tier = "none"
             var cursorShown = false
@@ -5475,7 +5590,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                         }
                     }
                 }
-                if !ok && tier != "yielded_user_active" && kind == "click" && (m.role == "AXRow" || m.role == "AXCell" || m.role == "AXImage" || m.role == "AXListItem") {
+                if !ok && tier != "yielded_user_active" && kind == "click" && (m.role == "AXRow" || m.role == "AXCell" || m.role == "AXImage" || m.role == "AXListItem" || (!m.inWebArea && (m.role == "AXStaticText" || m.role == "AXTextField"))) {
                     showClickCursor()
                     if selectAXContainerIfSupported(m.element) {
                         ok = true
@@ -5502,7 +5617,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                 let beforeTitle = isToggle ? (freshAXWindowTitle(winInfo: winInfo) ?? winInfo.title) : winInfo.title
                 let beforeVal = (isToggle ? matched.map { copyAXString($0.element, kAXValueAttribute) } : nil) ?? ""
                 let beforeSel = (isToggle ? matched.map { copyAXBool($0.element, kAXSelectedAttribute) ?? $0.selected } : nil) ?? false
-                let beforeHash = (allowActivate && isVisualCanvas) ? CaptureManager.shared.quickRoiSignature(windowID: winInfo.windowID, expectedSize: winInfo.bounds.size) : nil
+                let beforeHash = (allowActivate && isCoordinateCanvasClick) ? CaptureManager.shared.quickRoiSignature(windowID: winInfo.windowID, expectedSize: winInfo.bounds.size) : nil
 
                 if !acquireBatchFocus() {
                     ok = false
@@ -5536,8 +5651,8 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                             tier = "tier3_skylight_bg"
                         }
 
-                        // Tier 4 foreground HID fallback ONLY for canvas/games where visual signature did not change
-                        if allowActivate, isVisualCanvas, let bh = beforeHash {
+                        // Tier 4 foreground HID fallback for canvas/games or coordinate-only canvas clicks where visual signature did not change
+                        if allowActivate, isCoordinateCanvasClick, let bh = beforeHash {
                             usleep(85_000)
                             if let ah = CaptureManager.shared.quickRoiSignature(windowID: winInfo.windowID, expectedSize: winInfo.bounds.size), ah == bh {
                                 releaseBatchFocus()
@@ -5603,6 +5718,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             let shouldAppend = step["append"] as? Bool ?? false
             let shouldClear = step["clear"] as? Bool ?? !shouldAppend
             let explicitFG = step["foreground"] as? Bool ?? false
+            let shiftEnterNewlines = step["shift_enter_newlines"] as? Bool ?? false
             var ok = false
             var tier = "none"
             var stepDetail: String? = nil
@@ -5640,7 +5756,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                         _ = postKeyChordBackground(winInfo: winInfo, spec: "delete", globalHID: true, manageFocus: false)
                         usleep(45_000)
                     }
-                    let typed = postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: textVal, globalHID: true)
+                    let typed = postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: textVal, globalHID: true, shiftEnterNewlines: shiftEnterNewlines)
                     if typed && submit {
                         usleep(65_000)
                         _ = postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false)
@@ -5659,7 +5775,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             let beforeVal = (!ok ? matched.map { copyAXString($0.element, kAXValueAttribute) } : nil) ?? ""
             let sameBrowserOtherWindowActive = !ok && (SkyLightBridge.shared.liveFrontmostPID() == winInfo.pid)
                 && (keyWindowID(forPID: winInfo.pid) != UInt32(winInfo.windowID))
-            let allowDirectAXSet = !explicitFG && ((kind == "set_value") || (matched?.inWebArea == false) || sameBrowserOtherWindowActive)
+            let allowDirectAXSet = !explicitFG && !(shiftEnterNewlines && textVal.contains("\n")) && ((kind == "set_value") || (matched?.inWebArea == false) || sameBrowserOtherWindowActive)
             if !ok && allowDirectAXSet && !shouldAppend, let m = matched {
                 AXUIElementSetAttributeValue(m.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 var settable: DarwinBoolean = false
@@ -5839,7 +5955,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                             tier = "tier3_focus_failed"
                             stepDetail = "clear_refused_unfocused"
                         } else {
-                            didType = postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: textVal, globalHID: false)
+                            didType = postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: textVal, globalHID: false, shiftEnterNewlines: shiftEnterNewlines)
                             if didType && submit {
                                 usleep(45_000)
                                 _ = postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: false, manageFocus: false)
@@ -5871,7 +5987,8 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                                         text: textVal,
                                         globalHID: false,
                                         chunkUnits: 8,
-                                        interChunkUs: 10_000
+                                        interChunkUs: 10_000,
+                                        shiftEnterNewlines: shiftEnterNewlines
                                     )
                                     if retyped {
                                         usleep(35_000)
@@ -6001,8 +6118,8 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             continue
         }
 
-        if kind == "drag" {
-            func resolveDragEndpoint(prefix: String) -> (pt: CGPoint?, missing: Bool) {
+        if kind == "drag" || kind == "stroke" || kind == "path" {
+            func resolveDragEndpoint(prefix: String) -> (pt: CGPoint?, missing: Bool, usedSelector: Bool) {
                 let dEid = (step["\(prefix)id"] as? String) ?? (step["\(prefix)element"] as? String)
                 let dQuery = step["\(prefix)query"] as? String
                 let dRole = step["\(prefix)role"] as? String
@@ -6012,82 +6129,162 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                 if hasSel {
                     if let m = AXCache.shared.lookup(windowID: winInfo.windowID, id: dEid, query: dQuery, role: dRole, nth: dNth) {
                         if let lr = copyAXRect(m.element), lr.width > 0, lr.height > 0 {
-                            return (CGPoint(x: lr.midX - winInfo.bounds.origin.x, y: lr.midY - winInfo.bounds.origin.y), false)
+                            return (CGPoint(x: lr.midX - winInfo.bounds.origin.x, y: lr.midY - winInfo.bounds.origin.y), false, true)
                         }
-                        return (CGPoint(x: m.rect.midX, y: m.rect.midY), false)
+                        return (CGPoint(x: m.rect.midX, y: m.rect.midY), false, true)
                     }
-                    return (nil, true)
+                    return (nil, true, true)
                 }
                 if let nx = (step["\(prefix)x"] as? NSNumber)?.doubleValue,
                    let ny = (step["\(prefix)y"] as? NSNumber)?.doubleValue {
-                    return (CGPoint(x: nx * Double(invSX), y: ny * Double(invSY)), false)
+                    return (CGPoint(x: nx * Double(invSX), y: ny * Double(invSY)), false, false)
                 }
-                return (CGPoint.zero, false)
+                return (CGPoint.zero, false, false)
             }
 
-            let startRes = resolveDragEndpoint(prefix: "from_")
-            let endRes = resolveDragEndpoint(prefix: "to_")
-            guard !startRes.missing, !endRes.missing, let fromRel = startRes.pt, let toRel = endRes.pt else {
-                if !appendStepLog(["type": "drag", "ok": false, "tier": "target_not_found"], stepIndex: stepIdx) { break }
+            var pointsRel: [CGPoint] = []
+            var usedSelectorEndpoints = false
+            if let rawPoints = step["points"] as? [Any] {
+                for item in rawPoints {
+                    if let pair = item as? [NSNumber], pair.count >= 2 {
+                        pointsRel.append(CGPoint(x: pair[0].doubleValue * Double(invSX), y: pair[1].doubleValue * Double(invSY)))
+                    } else if let dict = item as? [String: Any],
+                              let px = (dict["x"] as? NSNumber)?.doubleValue,
+                              let py = (dict["y"] as? NSNumber)?.doubleValue {
+                        pointsRel.append(CGPoint(x: px * Double(invSX), y: py * Double(invSY)))
+                    }
+                }
+                if step["closed"] as? Bool == true, let firstPt = pointsRel.first, let lastPt = pointsRel.last,
+                   hypot(lastPt.x - firstPt.x, lastPt.y - firstPt.y) > 0.5 {
+                    pointsRel.append(firstPt)
+                }
+                guard pointsRel.count >= 2 else {
+                    if !appendStepLog(["type": kind, "ok": false, "tier": "invalid_points"], stepIndex: stepIdx) { break }
+                    continue
+                }
+            } else if kind == "stroke" || kind == "path" {
+                if !appendStepLog(["type": kind, "ok": false, "tier": "invalid_points"], stepIndex: stepIdx) { break }
                 continue
+            } else {
+                let startRes = resolveDragEndpoint(prefix: "from_")
+                let endRes = resolveDragEndpoint(prefix: "to_")
+                guard !startRes.missing, !endRes.missing, let fromRel = startRes.pt, let toRel = endRes.pt else {
+                    if !appendStepLog(["type": kind, "ok": false, "tier": "target_not_found"], stepIndex: stepIdx) { break }
+                    continue
+                }
+                usedSelectorEndpoints = startRes.usedSelector || endRes.usedSelector
+                pointsRel = [fromRel, toRel]
             }
 
             let buttonStr = (step["button"] as? String ?? "left").lowercased()
-            let steps = step["steps"] as? Int ?? 10
+            let defaultSteps = pointsRel.count > 2 ? 6 : 10
+            let stepsPerSeg = (step["steps_per_segment"] as? NSNumber)?.intValue ?? (step["steps"] as? NSNumber)?.intValue ?? defaultSteps
+            let curveMode = (step["curve"] as? String ?? "").lowercased()
+            let useLinear = (curveMode == "linear") || (curveMode != "ease" && (pointsRel.count > 2 || kind != "drag"))
             let modifiers = parseModifiersFromStep(step)
             let explicitFG = step["foreground"] as? Bool ?? false
-            let p0 = CGPoint(x: winInfo.bounds.origin.x + fromRel.x, y: winInfo.bounds.origin.y + fromRel.y)
-            let p1 = CGPoint(x: winInfo.bounds.origin.x + toRel.x, y: winInfo.bounds.origin.y + toRel.y)
+            let isVisualCanvas = AXCache.shared.getEntries(windowID: winInfo.windowID).count < 3
+            let isCanvasStroke = isVisualCanvas || (kind != "drag") || !usedSelectorEndpoints
+            let p0 = CGPoint(x: winInfo.bounds.origin.x + pointsRel[0].x, y: winInfo.bounds.origin.y + pointsRel[0].y)
+            let p1 = CGPoint(x: winInfo.bounds.origin.x + pointsRel[pointsRel.count - 1].x, y: winInfo.bounds.origin.y + pointsRel[pointsRel.count - 1].y)
 
-            let ok: Bool
-            let dragTier: String
-            if explicitFG && allowActivate {
-                VirtualCursorOverlay.shared.moveAndPerform(to: p0, winInfo: winInfo, targetRect: nil, effect: .dragStart)
-                releaseBatchFocus()
+            func runForegroundStroke() -> (ok: Bool, aborted: Bool) {
                 let spec = mouseButtonParams(buttonStr)
-                let stepCount = max(1, min(40, steps))
+                let samplesRel = buildStrokeSamples(points: pointsRel, stepsPerSegment: stepsPerSeg, linear: useLinear)
+                guard !samplesRel.isEmpty else { return (false, false) }
+                let isMulti = pointsRel.count > 2 || samplesRel.count > 20
+                let stepDelayUs: useconds_t = isMulti ? 6_000 : 12_000
+                var userMovedAbort = false
                 let res = runTier4ForegroundAssist(winInfo: winInfo) {
                     CGWarpMouseCursorPosition(p0)
                     usleep(18_000)
                     guard postMouseEventHID(type: spec.down, button: spec.btn, absPoint: p0, clickState: 1, flags: modifiers) else { return false }
-                    usleep(25_000)
-                    for s in 1...stepCount {
-                        let u = Double(s) / Double(stepCount)
-                        let eased = CGFloat(10.0 * u * u * u - 15.0 * u * u * u * u + 6.0 * u * u * u * u * u)
-                        let pt = CGPoint(x: p0.x + (p1.x - p0.x) * eased, y: p0.y + (p1.y - p0.y) * eased)
+                    usleep(isMulti ? 15_000 : 25_000)
+                    var prevAbs = p0
+                    let lastIdx = samplesRel.count - 1
+                    for (idx, relPt) in samplesRel.enumerated() {
+                        if let livePos = CGEvent(source: nil)?.location, hypot(livePos.x - prevAbs.x, livePos.y - prevAbs.y) > 18.0 {
+                            userMovedAbort = true
+                            _ = postMouseEventHID(type: spec.up, button: spec.btn, absPoint: prevAbs, clickState: 1, flags: modifiers)
+                            return false
+                        }
+                        let pt = CGPoint(x: winInfo.bounds.origin.x + relPt.x, y: winInfo.bounds.origin.y + relPt.y)
+                        let dx = Int64((pt.x - prevAbs.x).rounded())
+                        let dy = Int64((pt.y - prevAbs.y).rounded())
+                        prevAbs = pt
                         CGWarpMouseCursorPosition(pt)
-                        _ = postMouseEventHID(type: spec.dragged, button: spec.btn, absPoint: pt, clickState: 1, flags: modifiers)
+                        _ = postMouseEventHID(type: spec.dragged, button: spec.btn, absPoint: pt, clickState: 1, flags: modifiers, deltaX: dx, deltaY: dy)
                         VirtualCursorOverlay.shared.dragUpdate(to: pt, winInfo: winInfo)
-                        usleep(s == stepCount ? 35_000 : 12_000)
+                        usleep(idx == lastIdx ? (isMulti ? 22_000 : 35_000) : stepDelayUs)
                     }
                     return postMouseEventHID(type: spec.up, button: spec.btn, absPoint: p1, clickState: 1, flags: modifiers)
                 }
+                return (res.ok, res.userActiveAborted || userMovedAbort)
+            }
+
+            var ok = false
+            var dragTier = "tier3_skylight_drag"
+            if explicitFG && allowActivate {
+                VirtualCursorOverlay.shared.moveAndPerform(to: p0, winInfo: winInfo, targetRect: nil, effect: .dragStart)
+                releaseBatchFocus()
+                let res = runForegroundStroke()
                 ok = res.ok
-                dragTier = res.userActiveAborted ? "aborted_user_active" : "tier4_foreground_drag"
+                dragTier = res.aborted ? "aborted_user_active" : "tier4_foreground_drag"
                 VirtualCursorOverlay.shared.dragEnd(at: p1, winInfo: winInfo)
             } else if !acquireBatchFocus() {
                 ok = false
                 dragTier = "yielded_user_active"
             } else {
+                let beforeHash = (allowActivate && isCanvasStroke) ? CaptureManager.shared.quickRoiSignature(windowID: winInfo.windowID, expectedSize: winInfo.bounds.size) : nil
                 VirtualCursorOverlay.shared.moveAndPerform(to: p0, winInfo: winInfo, targetRect: nil, effect: .dragStart)
                 ok = skyLightBackgroundDrag(
                     winInfo: winInfo,
-                    fromRel: fromRel,
-                    toRel: toRel,
+                    pointsRel: pointsRel,
                     button: buttonStr,
                     modifiers: modifiers,
-                    steps: steps,
+                    stepsPerSegment: stepsPerSeg,
+                    linear: useLinear,
                     manageFocus: false,
+                    sendPrimer: !windowPrimed,
                     onStep: { pt in
                         VirtualCursorOverlay.shared.dragUpdate(to: pt, winInfo: winInfo)
                     }
                 )
+                if ok && buttonStr == "left" {
+                    windowPrimed = true
+                }
                 dragTier = ok ? "tier3_skylight_drag" : "tier3_drag_failed"
+                if allowActivate && isCanvasStroke, let bh = beforeHash {
+                    var shouldEscalate = !ok
+                    if ok {
+                        usleep(85_000)
+                        if let ah = CaptureManager.shared.quickRoiSignature(windowID: winInfo.windowID, expectedSize: winInfo.bounds.size), ah == bh {
+                            shouldEscalate = true
+                        }
+                    }
+                    if shouldEscalate {
+                        releaseBatchFocus()
+                        let fgRes = runForegroundStroke()
+                        if fgRes.aborted {
+                            ok = false
+                            dragTier = "aborted_user_active"
+                        } else if fgRes.ok {
+                            ok = true
+                            dragTier = "tier4_foreground_canvas_drag"
+                        }
+                    }
+                }
                 VirtualCursorOverlay.shared.dragEnd(at: p1, winInfo: winInfo)
             }
             releaseSamePidMicroLeaseIfNeeded()
-            if ok { cacheDirty = true; axFresh = false }
-            if !appendStepLog(["type": "drag", "ok": ok, "tier": dragTier], stepIndex: stepIdx) { break }
+            if ok {
+                cacheDirty = true
+                axFresh = false
+                if kind != "drag" || !usedSelectorEndpoints {
+                    hadCanvasDraw = true
+                }
+            }
+            if !appendStepLog(["type": kind, "ok": ok, "tier": dragTier], stepIndex: stepIdx) { break }
             continue
         }
 
@@ -6138,7 +6335,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             break
         }
     }
-    return (logs, captures, axFresh)
+    return (logs, captures, axFresh, hadCanvasDraw)
 }
 
 private final class AsyncBox<T>: @unchecked Sendable {
@@ -6443,7 +6640,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let prevEntries = AXCache.shared.getEntries(windowID: wid)
         let prevTitle = AXCache.shared.getLastTitle(windowID: wid)
 
-        let (logs, captures, axFresh) = executeBatchActions(winInfo: winInfo, actions: actions, allowActivate: allowActivate, maxEdge: maxEdge, stopOnError: stopOnError)
+        let (logs, captures, axFresh, hadCanvasDraw) = executeBatchActions(winInfo: winInfo, actions: actions, allowActivate: allowActivate, maxEdge: maxEdge, stopOnError: stopOnError)
         let verifiedTiers: Set<String> = [
             "tier3_skylight_type_verified", "tier1_ax_set_value", "tier1_ax_set_value_async",
             "already_selected", "tier1_select_verified", "tier3_select_verified", "ax_poll", "timer"
@@ -6484,7 +6681,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let headerTitle = ((observeAfter && !isTabSwitchedGuard) ? AXCache.shared.getLastWalkedTitle(windowID: wid) : nil) ?? (!winAfter.title.isEmpty ? winAfter.title : nil) ?? freshAXWindowTitle(winInfo: winAfter) ?? winAfter.title
         let shortTitle = String(headerTitle.prefix(64))
         var coordSpace = computeCoordSpace(winBounds: winAfter.bounds, maxEdge: maxEdge)
-        let nonVisualFailTiers: Set<String> = ["target_not_found", "missing_query", "missing_option", "missing_path", "file_not_found", "unknown_key", "skipped_after_failure", "user_switched_tab", "yielded_user_active", "aborted_user_active"]
+        let nonVisualFailTiers: Set<String> = ["target_not_found", "missing_query", "missing_option", "missing_path", "file_not_found", "invalid_points", "unknown_key", "skipped_after_failure", "user_switched_tab", "yielded_user_active", "aborted_user_active"]
         let anyFailed = logs.contains { ($0["ok"] as? Bool) == false }
         let hasVisualFailure = logs.contains {
             (($0["ok"] as? Bool) == false) && !nonVisualFailTiers.contains(($0["tier"] as? String) ?? "")
@@ -6492,13 +6689,13 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let canDiff = observeAfter && !isTabSwitchedGuard && ((axMode == "diff") || (axMode == "auto" && !prevEntries.isEmpty && prevTitle == shortTitle && !anyFailed))
         let diffTextOpt: String? = canDiff ? formatAXDiff(prev: prevEntries, curr: entries, winBounds: winAfter.bounds, coordSpace: coordSpace) : nil
         let axDiffUnchanged = (diffTextOpt != nil && diffTextOpt!.contains("(no DOM changes)"))
-        let visualMutatingKinds: Set<String> = ["click", "select", "key", "scroll", "drag", "ax_action", "hover", "select_file"]
+        let visualMutatingKinds: Set<String> = ["click", "select", "key", "scroll", "drag", "stroke", "path", "ax_action", "hover", "select_file"]
         let hadMutatingStep = logs.contains { l in
             ((l["ok"] as? Bool) == true) && visualMutatingKinds.contains((l["type"] as? String) ?? "")
         }
         let zeroContentEntries = entries.isEmpty || (entries.allSatisfy({ $0.isTab }) && prevEntries.contains(where: { !$0.isTab }))
 
-        let needImage = observeAfter && !isTabSwitchedGuard && (imagePolicy == "always" || (imagePolicy == "auto" && (entries.count < 3 || zeroContentEntries || hasVisualFailure)))
+        let needImage = observeAfter && !isTabSwitchedGuard && (imagePolicy == "always" || (imagePolicy == "auto" && (entries.count < 3 || zeroContentEntries || hasVisualFailure || hadCanvasDraw)))
 
         var content: [[String: Any]] = []
         var imgInfo = "image=omitted"
@@ -6519,22 +6716,23 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
                 ])
             }
         } else if observeAfter && !isTabSwitchedGuard && imagePolicy == "auto" && axDiffUnchanged && hadMutatingStep {
-            // Defense-in-depth: when a mutating action yields zero AX diff, verify pixels once against last observed hash
-            if let (rawCG, srcKind) = CaptureManager.shared.captureCGImage(windowID: winAfter.windowID, maxEdge: maxEdge, preferCachedMaxAgeMs: 0.0, expectedSize: winAfter.bounds.size),
-               let curHash = CaptureManager.shared.hashCGImage64x64(rawCG) {
-                let prevHash = CaptureManager.shared.lastObservedRoiHash(windowID: wid)
-                CaptureManager.shared.recordObservedRoiHash(windowID: wid, hash: curHash)
-                if let ph = prevHash, curHash != ph {
-                    let prepared = prepareCGImage(rawCG, maxEdge: maxEdge, exactTargetSize: coordSpace)
-                    if let (jpegData, iw, ih) = encodeJPEG(prepared, quality: 0.72) {
-                        coordSpace = CGSize(width: iw, height: ih)
-                        imgInfo = "image=\(iw)x\(ih) src=\(srcKind)"
-                        visualChangedTag = " visual_changed=true"
-                        content.append([
-                            "type": "image",
-                            "data": jpegData.base64EncodedString(),
-                            "mimeType": "image/jpeg"
-                        ])
+            // Defense-in-depth: hash prepared coordSpace sRGB image (identical pipeline to cua_observe) to prevent Retina false positives
+            if let (rawCG, srcKind) = CaptureManager.shared.captureCGImage(windowID: winAfter.windowID, maxEdge: maxEdge, preferCachedMaxAgeMs: 0.0, expectedSize: winAfter.bounds.size) {
+                let prepared = prepareCGImage(rawCG, maxEdge: maxEdge, exactTargetSize: coordSpace)
+                if let curHash = CaptureManager.shared.hashCGImage64x64(prepared) {
+                    let prevHash = CaptureManager.shared.lastObservedRoiHash(windowID: wid)
+                    CaptureManager.shared.recordObservedRoiHash(windowID: wid, hash: curHash)
+                    if let ph = prevHash, curHash != ph {
+                        if let (jpegData, iw, ih) = encodeJPEG(prepared, quality: 0.72) {
+                            coordSpace = CGSize(width: iw, height: ih)
+                            imgInfo = "image=\(iw)x\(ih) src=\(srcKind)"
+                            visualChangedTag = " visual_changed=true"
+                            content.append([
+                                "type": "image",
+                                "data": jpegData.base64EncodedString(),
+                                "mimeType": "image/jpeg"
+                            ])
+                        }
                     }
                 }
             }
@@ -6637,7 +6835,7 @@ private let mcpToolsSchema: [[String: Any]] = [
                     "type": "array",
                     "items": [
                         "type": "object",
-                        "description": "e.g. {\"type\":\"click\",\"id\":\"e4\"} (optional modifiers, foreground) or {\"type\":\"hover\",\"id\":\"e4\"} or {\"type\":\"select\",\"id\":\"e5\",\"option\":\"Programming\"} or {\"type\":\"select_file\",\"path\":\"/abs/path/file.png\",\"id\":\"e6\"} (optional trigger id/query/x,y; drives native file picker without touching clipboard) or {\"type\":\"type\",\"id\":\"e2\",\"value\":\"hi\",\"submit\":true} (already focuses, clears by default, and verifies text — do NOT prepend click+cmd+a+Delete; pass append:true or clear:false to keep text) or {\"type\":\"key\",\"value\":\"cmd+l\"} or {\"type\":\"scroll\",\"delta\":-5,\"dx\":0} or {\"type\":\"drag\",\"from_x\":100,\"from_y\":200,\"to_x\":300,\"to_y\":200} or {\"type\":\"wait_text\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_gone\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_change\",\"ms\":2500} or {\"type\":\"wait_ms\",\"ms\":500} or {\"type\":\"capture\",\"crop\":[100,100,640,360],\"label\":\"Step 1\"}"
+                        "description": "e.g. {\"type\":\"click\",\"id\":\"e4\"} (optional modifiers, foreground) or {\"type\":\"hover\",\"id\":\"e4\"} or {\"type\":\"select\",\"id\":\"e5\",\"option\":\"Programming\"} or {\"type\":\"select_file\",\"path\":\"/abs/path/file.png\",\"id\":\"e6\"} (optional trigger id/query/x,y; drives native file picker without touching clipboard) or {\"type\":\"type\",\"id\":\"e2\",\"value\":\"hi\",\"submit\":true} (already focuses, clears by default, and verifies text — pass append:true, clear:false, or shift_enter_newlines:true for chats) or {\"type\":\"key\",\"value\":\"cmd+l\",\"hold_ms\":0} or {\"type\":\"scroll\",\"delta\":-5,\"dx\":0} or {\"type\":\"drag\",\"from_x\":100,\"from_y\":200,\"to_x\":300,\"to_y\":200} or {\"type\":\"stroke\",\"points\":[[100,100],[180,140],[220,220]],\"closed\":false} (continuous multi-point path without lifting button; also works on drag.points) or {\"type\":\"wait_text\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_gone\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_change\",\"ms\":2500} or {\"type\":\"wait_ms\",\"ms\":500} or {\"type\":\"capture\",\"crop\":[100,100,640,360],\"label\":\"Step 1\"}"
                     ]
                 ],
                 "observe_after": ["type": "boolean", "description": "Default true"],
@@ -6881,6 +7079,28 @@ struct CUAMacOSMain {
             expect(!shouldPruneCollapsedNode(parentTiny: true, isTiny: false, offWin: false), "prune_keep_visible_popover_under_zero_anchor")
             expect(shouldPruneCollapsedNode(parentTiny: true, isTiny: true, offWin: false), "prune_collapsed_drawer_descendant")
             expect(shouldPruneCollapsedNode(parentTiny: true, isTiny: false, offWin: true), "prune_offscreen_under_tiny")
+
+            // Multi-point continuous stroke sampling (2-point quintic ease vs multi-point linear uniform + total cap)
+            let twoPtEase = buildStrokeSamples(points: [CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 0)], stepsPerSegment: 4, linear: false)
+            expect(twoPtEase.count == 4 && abs(twoPtEase.last!.x - 100.0) < 0.01 && twoPtEase[0].x < 20.0, "stroke_two_point_quintic_ease")
+            let polyLinear = buildStrokeSamples(points: [CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 0), CGPoint(x: 100, y: 100)], stepsPerSegment: 4, linear: true)
+            expect(polyLinear.count == 8 && abs(polyLinear[0].x - 25.0) < 0.01 && abs(polyLinear[3].x - 100.0) < 0.01 && abs(polyLinear.last!.y - 100.0) < 0.01, "stroke_multipoint_linear_uniform")
+
+            // Prepared-image hash determinism across identical Retina 2x captures (no false visual_changed)
+            if let cs = CGColorSpace(name: CGColorSpace.sRGB),
+               let rCtx = CGContext(data: nil, width: 200, height: 120, bitsPerComponent: 8, bytesPerRow: 200 * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                rCtx.setFillColor(red: 0.2, green: 0.4, blue: 0.7, alpha: 1.0)
+                rCtx.fill(CGRect(x: 0, y: 0, width: 200, height: 120))
+                rCtx.setFillColor(red: 0.9, green: 0.3, blue: 0.2, alpha: 1.0)
+                rCtx.fill(CGRect(x: 30, y: 20, width: 60, height: 40))
+                if let rawRetina = rCtx.makeImage() {
+                    let prepA = prepareCGImage(rawRetina, maxEdge: 1280, exactTargetSize: CGSize(width: 100, height: 60))
+                    let prepB = prepareCGImage(rawRetina, maxEdge: 1280, exactTargetSize: CGSize(width: 100, height: 60))
+                    let hA = CaptureManager.shared.hashCGImage64x64(prepA)
+                    let hB = CaptureManager.shared.hashCGImage64x64(prepB)
+                    expect(hA != nil && hA == hB, "prepared_retina_hash_deterministic")
+                }
+            }
 
             // Uniform flat frame detection (catches solid gray crashed renderer tabs with scrollbar border, rejects real UI)
             if let cs = CGColorSpace(name: CGColorSpace.sRGB),

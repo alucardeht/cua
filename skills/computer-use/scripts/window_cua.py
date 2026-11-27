@@ -2226,6 +2226,7 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
     out = []
     queue = []
     try:
+        k_true = None
         try:
             k_true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue").value
             if k_true:
@@ -2233,12 +2234,7 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
                 ax.AXUIElementSetAttributeValue(app_ref, h["cf_str"]("AXManualAccessibility"), k_true)
         except Exception:
             pass
-        chosen_win = h["pick_target_ax_window"](app_ref, win_x, win_y)
-        if chosen_win is not None:
-            queue.append((chosen_win, False, False, 1, False))
 
-        visited = 0
-        pruned = 0
         interactive_roles = {
             "AXButton",
             "AXLink",
@@ -2257,77 +2253,101 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
             "AXStaticText",
             "AXHeading",
         }
-        while queue and visited < max_nodes and (visited + pruned) < max_nodes * 4:
-            node, in_web, in_tab_strip, tier, parent_tiny = queue.pop(0)
-            try:
-                role = get_str_attr(node, "AXRole")
-                if role in {"AXMenuBar", "AXMenuBarItem"}:
-                    continue
-                b = get_bounds(node)
-                subrole = get_str_attr(node, "AXSubrole")
-                is_tiny = (role not in {"AXWindow", "AXWebArea", "AXApplication"}) and (
-                    (b is not None and (b[2] <= 2 or b[3] <= 2)) or subrole == "AXEmptyGroup"
-                )
-                off_win = (
-                    b is not None
-                    and win_w > 0
-                    and win_h > 0
-                    and (b[0] - win_x + b[2] <= 0 or b[1] - win_y + b[3] <= 0 or b[0] - win_x >= win_w or b[1] - win_y >= win_h)
-                )
-                if parent_tiny and (is_tiny or off_win):
-                    pruned += 1
-                    continue
-                visited += 1
-                node_label_low = (get_str_attr(node, "AXTitle") or get_str_attr(node, "AXDescription")).lower()
-                now_in_web = in_web or (role == "AXWebArea")
-                now_tab_strip = in_tab_strip or role in BROWSER_TAB_ROLES or (
-                    role in {"AXToolbar", "AXTabGroup"} and node_label_low in {"tabs", "tab bar", "panels"}
-                )
-                now_tier = 0 if role in {"AXDialog", "AXSheet", "AXPopover", "AXAlertDialog", "AXLandmarkMain"} else (2 if (tier != 0 and role == "AXLandmarkContentInfo") else tier)
-                if b and b[2] > 2 and b[3] > 2 and role in interactive_roles:
-                    rel_x = b[0] - win_x
-                    rel_y = b[1] - win_y
-                    bw, bh = b[2], b[3]
-                    if not (win_w > 0 and win_h > 0 and (rel_x + bw <= 0 or rel_y + bh <= 0 or rel_x >= win_w or rel_y >= win_h)):
-                        label = (
-                            get_str_attr(node, "AXTitle")
-                            or get_str_attr(node, "AXDescription")
-                            or get_str_attr(node, "AXHelp")
-                        )
-                        val = get_str_attr(node, "AXValue")[:160]
-                        if role != "AXStaticText" or label or val:
-                            en_ref = copy_attr(node, "AXEnabled")
-                            enabled = True
-                            if en_ref:
-                                if cf.CFGetTypeID(en_ref) == h["bool_type_id"]:
-                                    enabled = bool(cf.CFBooleanGetValue(en_ref))
-                                cf.CFRelease(en_ref)
-                            out.append(
-                                {
-                                    "role": role,
-                                    "label": label,
-                                    "value": val,
-                                    "bounds": [max(0, rel_x), max(0, rel_y), bw, bh],
-                                    "enabled": enabled,
-                                    "in_web_content": now_in_web,
-                                    "is_tab_chrome": now_tab_strip,
-                                    "content_tier": now_tier,
-                                }
+
+        def _walk_once() -> list:
+            pass_out = []
+            chosen_win = h["pick_target_ax_window"](app_ref, win_x, win_y)
+            if chosen_win is not None:
+                queue.append((chosen_win, False, False, 1, False))
+            visited = 0
+            pruned = 0
+            while queue and visited < max_nodes and (visited + pruned) < max_nodes * 4:
+                node, in_web, in_tab_strip, tier, parent_tiny = queue.pop(0)
+                try:
+                    role = get_str_attr(node, "AXRole")
+                    if role in {"AXMenuBar", "AXMenuBarItem"}:
+                        continue
+                    b = get_bounds(node)
+                    subrole = get_str_attr(node, "AXSubrole")
+                    is_tiny = (role not in {"AXWindow", "AXWebArea", "AXApplication"}) and (
+                        (b is not None and (b[2] <= 2 or b[3] <= 2)) or subrole == "AXEmptyGroup"
+                    )
+                    off_win = (
+                        b is not None
+                        and win_w > 0
+                        and win_h > 0
+                        and (b[0] - win_x + b[2] <= 0 or b[1] - win_y + b[3] <= 0 or b[0] - win_x >= win_w or b[1] - win_y >= win_h)
+                    )
+                    if parent_tiny and (is_tiny or off_win):
+                        pruned += 1
+                        continue
+                    visited += 1
+                    node_label_low = (get_str_attr(node, "AXTitle") or get_str_attr(node, "AXDescription")).lower()
+                    now_in_web = in_web or (role == "AXWebArea")
+                    now_tab_strip = in_tab_strip or role in BROWSER_TAB_ROLES or (
+                        role in {"AXToolbar", "AXTabGroup"} and node_label_low in {"tabs", "tab bar", "panels"}
+                    )
+                    now_tier = 0 if role in {"AXDialog", "AXSheet", "AXPopover", "AXAlertDialog", "AXLandmarkMain"} else (2 if (tier != 0 and role == "AXLandmarkContentInfo") else tier)
+                    if b and b[2] > 2 and b[3] > 2 and role in interactive_roles:
+                        rel_x = b[0] - win_x
+                        rel_y = b[1] - win_y
+                        bw, bh = b[2], b[3]
+                        if not (win_w > 0 and win_h > 0 and (rel_x + bw <= 0 or rel_y + bh <= 0 or rel_x >= win_w or rel_y >= win_h)):
+                            label = (
+                                get_str_attr(node, "AXTitle")
+                                or get_str_attr(node, "AXDescription")
+                                or get_str_attr(node, "AXHelp")
                             )
-                for child_attr in ("AXChildren", "AXVisibleChildren", "AXContents"):
-                    ch_ref = copy_attr(node, child_attr)
-                    if ch_ref:
-                        try:
-                            if cf.CFGetTypeID(ch_ref) == h["arr_type_id"]:
-                                c_len = min(int(cf.CFArrayGetCount(ch_ref)), 200)
-                                for idx in range(c_len):
-                                    c_ptr = cf.CFArrayGetValueAtIndex(ch_ref, idx)
-                                    if c_ptr and len(queue) + visited < max_nodes * 2:
-                                        queue.append((cf.CFRetain(c_ptr), now_in_web, now_tab_strip, now_tier, is_tiny))
-                        finally:
-                            cf.CFRelease(ch_ref)
-            finally:
-                cf.CFRelease(node)
+                            val = get_str_attr(node, "AXValue")[:160]
+                            if role != "AXStaticText" or label or val:
+                                en_ref = copy_attr(node, "AXEnabled")
+                                enabled = True
+                                if en_ref:
+                                    if cf.CFGetTypeID(en_ref) == h["bool_type_id"]:
+                                        enabled = bool(cf.CFBooleanGetValue(en_ref))
+                                    cf.CFRelease(en_ref)
+                                pass_out.append(
+                                    {
+                                        "role": role,
+                                        "label": label,
+                                        "value": val,
+                                        "bounds": [max(0, rel_x), max(0, rel_y), bw, bh],
+                                        "enabled": enabled,
+                                        "in_web_content": now_in_web,
+                                        "is_tab_chrome": now_tab_strip,
+                                        "content_tier": now_tier,
+                                    }
+                                )
+                    for child_attr in ("AXChildren", "AXVisibleChildren", "AXContents"):
+                        ch_ref = copy_attr(node, child_attr)
+                        if ch_ref:
+                            try:
+                                if cf.CFGetTypeID(ch_ref) == h["arr_type_id"]:
+                                    c_len = min(int(cf.CFArrayGetCount(ch_ref)), 200)
+                                    for idx in range(c_len):
+                                        c_ptr = cf.CFArrayGetValueAtIndex(ch_ref, idx)
+                                        if c_ptr and len(queue) + visited < max_nodes * 2:
+                                            queue.append((cf.CFRetain(c_ptr), now_in_web, now_tab_strip, now_tier, is_tiny))
+                            finally:
+                                cf.CFRelease(ch_ref)
+                finally:
+                    cf.CFRelease(node)
+            for leftover in queue:
+                cf.CFRelease(leftover[0])
+            queue.clear()
+            return pass_out
+
+        out = _walk_once()
+        # Fallback to AXEnhancedUserInterface only when first pass found no web DOM (e.g. Firefox/Zen Gecko)
+        if k_true and (not any(e.get("in_web_content") for e in out)) and (any(e.get("is_tab_chrome") for e in out) or len(out) <= 8):
+            try:
+                ax.AXUIElementSetAttributeValue(app_ref, h["cf_str"]("AXEnhancedUserInterface"), k_true)
+                time.sleep(0.15)
+                retry_out = _walk_once()
+                if len(retry_out) > len(out) or any(e.get("in_web_content") for e in retry_out):
+                    out = retry_out
+            except Exception:
+                pass
     finally:
         for leftover in queue:
             cf.CFRelease(leftover[0])
@@ -4001,6 +4021,7 @@ def _select_file_windows(window_id: int, file_path: str) -> dict:
 
     dlg_handle = ctypes.wintypes.HWND(dialog_hwnd)
     edit_hwnd = None
+    edit_priority = 0  # 3=direct child of ComboBox 1148, 2=Edit with id 1148/1001, 1=fallback Edit
     combo_1148_hwnd = None
     ok_hwnd = None
     if hasattr(user32, "GetDlgItem"):
@@ -4012,19 +4033,37 @@ def _select_file_windows(window_id: int, file_path: str) -> dict:
         if item_ok:
             ok_hwnd = int(item_ok)
 
+    if combo_1148_hwnd and hasattr(user32, "EnumChildWindows"):
+        def find_combo_edit_cb(child, _):
+            nonlocal edit_hwnd, edit_priority
+            cls_buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(child, cls_buf, 64)
+            if cls_buf.value.strip() == "Edit":
+                edit_hwnd = int(child)
+                edit_priority = 3
+                return False
+            return True
+
+        user32.EnumChildWindows(ctypes.wintypes.HWND(combo_1148_hwnd), enum_proc(find_combo_edit_cb), 0)
+
     def find_controls_cb(child, _):
-        nonlocal edit_hwnd, ok_hwnd
+        nonlocal edit_hwnd, edit_priority, ok_hwnd
         cls_buf = ctypes.create_unicode_buffer(64)
         user32.GetClassNameW(child, cls_buf, 64)
         cls_name = cls_buf.value.strip()
         ctrl_id = int(user32.GetDlgCtrlID(child) or 0) if hasattr(user32, "GetDlgCtrlID") else 0
-        if cls_name == "Edit" and (ctrl_id == 1148 or edit_hwnd is None or edit_hwnd == combo_1148_hwnd):
-            edit_hwnd = int(child)
+        if cls_name == "Edit" and edit_priority < 3:
+            if ctrl_id in {1148, 1001} and edit_priority < 2:
+                edit_hwnd = int(child)
+                edit_priority = 2
+            elif edit_priority < 1 and (edit_hwnd is None or edit_hwnd == combo_1148_hwnd):
+                edit_hwnd = int(child)
+                edit_priority = 1
         elif cls_name == "Button" and (ctrl_id == 1 or ok_hwnd is None):
             ok_hwnd = int(child)
         return True
 
-    if hasattr(user32, "EnumChildWindows"):
+    if hasattr(user32, "EnumChildWindows") and (edit_priority < 3 or ok_hwnd is None):
         user32.EnumChildWindows(dlg_handle, enum_proc(find_controls_cb), 0)
 
     target_edit = ctypes.wintypes.HWND(edit_hwnd if edit_hwnd else dialog_hwnd)
@@ -4041,7 +4080,29 @@ def _select_file_windows(window_id: int, file_path: str) -> dict:
         user32.PostMessageW(dlg_handle, WM_COMMAND, 1, 0)
         user32.PostMessageW(target_edit, WM_KEYDOWN, 0x0D, 0)
         user32.PostMessageW(target_edit, WM_KEYUP, 0x0D, 0)
-    return {"dialog_window_id": dialog_hwnd, "edit_hwnd": edit_hwnd, "ok_hwnd": ok_hwnd, "path": file_path}
+    dialog_closed = True
+    is_live_win32 = isinstance(user32, getattr(ctypes, "WinDLL", object))
+    if is_live_win32 and hasattr(user32, "IsWindowVisible"):
+        dialog_closed = False
+        retried_enter = False
+        deadline = time.monotonic() + 1.5
+        retry_at = time.monotonic() + 0.45
+        while time.monotonic() < deadline:
+            time.sleep(0.08)
+            if not user32.IsWindow(dlg_handle) or not user32.IsWindowVisible(dlg_handle):
+                dialog_closed = True
+                break
+            if not retried_enter and time.monotonic() >= retry_at:
+                retried_enter = True
+                user32.PostMessageW(target_edit, WM_KEYDOWN, 0x0D, 0)
+                user32.PostMessageW(target_edit, WM_KEYUP, 0x0D, 0)
+    return {
+        "dialog_window_id": dialog_hwnd,
+        "edit_hwnd": edit_hwnd,
+        "ok_hwnd": ok_hwnd,
+        "path": file_path,
+        "dialog_closed": dialog_closed,
+    }
 
 
 def select_file_in_dialog(
@@ -4154,11 +4215,17 @@ def _resolve_windows_vk(user32, key_tok: str) -> tuple:
     raise ValueError(f"Unsupported Windows key name: {key_tok}")
 
 
-def _send_windows_key_chord(user32, msg_hwnd, vk_code: int, modifiers: list, cls_name: str = "") -> None:
+def _send_windows_key_chord(user32, msg_hwnd, vk_code: int, modifiers: list, cls_name: str = "", hold_ms: int = 0) -> None:
     mods = list(dict.fromkeys(modifiers or []))
+    is_live_win32 = isinstance(user32, getattr(ctypes, "WinDLL", object))
+    hold_s = (max(0, min(3000, int(hold_ms or 0))) / 1000.0) if is_live_win32 else 0.0
     if not mods:
         user32.PostMessageW(msg_hwnd, WM_KEYDOWN, int(vk_code), 0)
-        user32.PostMessageW(msg_hwnd, WM_KEYUP, int(vk_code), 0)
+        try:
+            if hold_s > 0:
+                time.sleep(hold_s)
+        finally:
+            user32.PostMessageW(msg_hwnd, WM_KEYUP, int(vk_code), 0)
         return
     if mods == ["ctrl"] and int(vk_code) == ord("A") and cls_name.lower() == "edit" and hasattr(user32, "SendMessageW"):
         user32.SendMessageW(msg_hwnd, EM_SETSEL, 0, -1)
@@ -4166,7 +4233,11 @@ def _send_windows_key_chord(user32, msg_hwnd, vk_code: int, modifiers: list, cls
     if mods == ["alt"]:
         alt_lp = 1 << 29
         user32.PostMessageW(msg_hwnd, WM_SYSKEYDOWN, int(vk_code), alt_lp)
-        user32.PostMessageW(msg_hwnd, WM_SYSKEYUP, int(vk_code), alt_lp | (1 << 30) | (1 << 31))
+        try:
+            if hold_s > 0:
+                time.sleep(hold_s)
+        finally:
+            user32.PostMessageW(msg_hwnd, WM_SYSKEYUP, int(vk_code), alt_lp | (1 << 30) | (1 << 31))
         return
     mod_vks = []
     for mod in mods:
@@ -4207,7 +4278,13 @@ def _send_windows_key_chord(user32, msg_hwnd, vk_code: int, modifiers: list, cls
             user32.PostMessageW(msg_hwnd, WM_SYSKEYDOWN if mvk == VK_MENU else WM_KEYDOWN, mvk, 0)
         down_msg = WM_SYSKEYDOWN if VK_MENU in mod_vks and VK_CONTROL not in mod_vks else WM_KEYDOWN
         up_msg = WM_SYSKEYUP if VK_MENU in mod_vks and VK_CONTROL not in mod_vks else WM_KEYUP
-        if attached and hasattr(user32, "SendMessageW"):
+        if hold_s > 0:
+            user32.PostMessageW(msg_hwnd, down_msg, int(vk_code), 0)
+            try:
+                time.sleep(hold_s)
+            finally:
+                user32.PostMessageW(msg_hwnd, up_msg, int(vk_code), 0)
+        elif attached and hasattr(user32, "SendMessageW"):
             user32.SendMessageW(msg_hwnd, down_msg, int(vk_code), 0)
             user32.SendMessageW(msg_hwnd, up_msg, int(vk_code), 0)
         else:
@@ -4580,13 +4657,16 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
                 _restore_clipboard(prior_clip)
         elif kind == "key":
             msg_hwnd, _, _, _, _, cls_name = _resolve_windows_target_point_full(user32, hwnd, action.get("x", 10), action.get("y", 10))
+            hold_ms = max(0, min(3000, int(action.get("hold_ms", 0) or 0)))
             if "key" in action:
                 mods, key_tok = _parse_key_chord(action["key"])
                 code, implicit_mods = _resolve_windows_vk(user32, key_tok)
-                _send_windows_key_chord(user32, msg_hwnd, code, [*mods, *implicit_mods], cls_name=cls_name)
+                _send_windows_key_chord(user32, msg_hwnd, code, [*mods, *implicit_mods], cls_name=cls_name, hold_ms=hold_ms)
             else:
                 code = int(action["code"])
                 user32.PostMessageW(msg_hwnd, WM_KEYDOWN, code, 0)
+                if is_live_win32 and hold_ms > 0:
+                    time.sleep(hold_ms / 1000.0)
                 user32.PostMessageW(msg_hwnd, WM_KEYUP, code, 0)
         return action_meta
 

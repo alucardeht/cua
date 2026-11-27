@@ -21,6 +21,7 @@ INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -29,6 +30,13 @@ MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x01000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 MOD_VK: dict[str, int] = {"ctrl": VK_CONTROL, "shift": VK_SHIFT, "alt": VK_MENU, "win": VK_LWIN, "cmd": VK_LWIN}
 
@@ -137,6 +145,83 @@ def _get_live_cursor_pos() -> tuple[int, int] | None:
     return None
 
 
+def build_stroke_samples(
+    points: list[tuple[int, int]],
+    steps_per_segment: int = 10,
+    max_total_steps: int = 240,
+) -> list[tuple[int, int]]:
+    if len(points) < 2:
+        return []
+    seg_count = len(points) - 1
+    per_seg = max(1, min(40, min(int(steps_per_segment), max(1, int(max_total_steps) // seg_count))))
+    out: list[tuple[int, int]] = []
+    for seg_idx in range(seg_count):
+        ax, ay = points[seg_idx]
+        bx, by = points[seg_idx + 1]
+        for s in range(1, per_seg + 1):
+            frac = float(s) / float(per_seg)
+            out.append((int(round(ax + (bx - ax) * frac)), int(round(ay + (by - ay) * frac))))
+    return out
+
+
+def _sendinput_move_abs(abs_x: int, abs_y: int) -> bool:
+    if not is_live_win32():
+        return False
+    user32 = ctypes.windll.user32
+    vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+    vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+    vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+    vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    if vw > 1 and vh > 1:
+        nx = max(0, min(65535, int(round(((int(abs_x) - vx) * 65535.0) / float(vw - 1)))))
+        ny = max(0, min(65535, int(round(((int(abs_y) - vy) * 65535.0) / float(vh - 1)))))
+        flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+        if _send_inputs([_INPUT(INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(nx, ny, 0, flags, 0, 0)))]):
+            return True
+    user32.SetCursorPos(int(abs_x), int(abs_y))
+    return True
+
+
+def sendinput_path(
+    points_abs: list[tuple[int, int]],
+    button: str = "left",
+    steps_per_segment: int = 6,
+    modifiers: list[str] | None = None,
+) -> bool:
+    if len(points_abs) < 2 or not is_live_win32():
+        return False
+    samples = build_stroke_samples(points_abs, steps_per_segment=steps_per_segment)
+    if not samples:
+        return False
+    mod_vks = [MOD_VK[m] for m in (modifiers or []) if m in MOD_VK]
+    down_f, up_f = _mouse_flags(button)
+    start_pt = (int(points_abs[0][0]), int(points_abs[0][1]))
+    _sendinput_move_abs(start_pt[0], start_pt[1])
+    last_inj = start_pt
+    is_multi = len(points_abs) > 2 or len(samples) > 20
+    step_sleep = 0.008 if is_multi else 0.015
+    time.sleep(0.02)
+    if mod_vks:
+        _send_inputs([_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, 0))) for vk in mod_vks])
+    try:
+        if not _send_inputs([_INPUT(INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, down_f, 0, 0)))]):
+            return False
+        time.sleep(0.018 if is_multi else 0.03)
+        for ix, iy in samples:
+            cur = _get_live_cursor_pos()
+            if cur is not None and (abs(cur[0] - last_inj[0]) > 14 or abs(cur[1] - last_inj[1]) > 14):
+                _send_inputs([_INPUT(INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_f, 0, 0)))])
+                return False
+            _sendinput_move_abs(ix, iy)
+            last_inj = (ix, iy)
+            time.sleep(step_sleep)
+        time.sleep(0.022 if is_multi else 0.035)
+        return _send_inputs([_INPUT(INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_f, 0, 0)))])
+    finally:
+        if mod_vks:
+            _send_inputs([_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))) for vk in reversed(mod_vks)])
+
+
 def sendinput_drag(
     from_abs: tuple[int, int],
     to_abs: tuple[int, int],
@@ -144,40 +229,10 @@ def sendinput_drag(
     steps: int = 10,
     modifiers: list[str] | None = None,
 ) -> bool:
-    if not is_live_win32():
-        return False
-    user32 = ctypes.windll.user32
-    mod_vks = [MOD_VK[m] for m in (modifiers or []) if m in MOD_VK]
-    down_f, up_f = _mouse_flags(button)
-    step_count = max(1, min(40, int(steps)))
-    user32.SetCursorPos(int(from_abs[0]), int(from_abs[1]))
-    last_inj = (int(from_abs[0]), int(from_abs[1]))
-    time.sleep(0.02)
-    if mod_vks:
-        _send_inputs([_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, 0))) for vk in mod_vks])
-    try:
-        if not _send_inputs([_INPUT(INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, down_f, 0, 0)))]):
-            return False
-        time.sleep(0.03)
-        for s in range(1, step_count + 1):
-            cur = _get_live_cursor_pos()
-            if cur is not None and (abs(cur[0] - last_inj[0]) > 14 or abs(cur[1] - last_inj[1]) > 14):
-                _send_inputs([_INPUT(INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_f, 0, 0)))])
-                return False
-            frac = float(s) / float(step_count)
-            ix = int(round(from_abs[0] + (to_abs[0] - from_abs[0]) * frac))
-            iy = int(round(from_abs[1] + (to_abs[1] - from_abs[1]) * frac))
-            user32.SetCursorPos(ix, iy)
-            last_inj = (ix, iy)
-            time.sleep(0.015)
-        time.sleep(0.035)
-        return _send_inputs([_INPUT(INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_f, 0, 0)))])
-    finally:
-        if mod_vks:
-            _send_inputs([_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))) for vk in reversed(mod_vks)])
+    return sendinput_path([from_abs, to_abs], button=button, steps_per_segment=steps, modifiers=modifiers)
 
 
-def sendinput_key_chord(cua_mod: Any, key_spec: str) -> bool:
+def sendinput_key_chord(cua_mod: Any, key_spec: str, hold_ms: int = 0) -> bool:
     if not is_live_win32():
         return False
     parse_chord = getattr(cua_mod, "_parse_key_chord", None)
@@ -187,6 +242,19 @@ def sendinput_key_chord(cua_mod: Any, key_spec: str) -> bool:
     mods, tok = parse_chord(key_spec)
     vk_code, implicit = resolve_vk(ctypes.windll.user32, tok)
     mod_vks = [MOD_VK[m] for m in dict.fromkeys([*mods, *implicit]) if m in MOD_VK]
+    clamped_hold = max(0, min(3000, int(hold_ms or 0)))
+    if clamped_hold > 0:
+        down_seq = [_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, 0))) for vk in mod_vks]
+        down_seq.append(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(int(vk_code), 0, 0, 0, 0))))
+        up_seq = [_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(int(vk_code), 0, KEYEVENTF_KEYUP, 0, 0)))]
+        up_seq.extend(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))) for vk in reversed(mod_vks))
+        if not _send_inputs(down_seq):
+            return False
+        try:
+            time.sleep(clamped_hold / 1000.0)
+        finally:
+            _send_inputs(up_seq)
+        return True
     seq = [_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(vk, 0, 0, 0, 0))) for vk in mod_vks]
     seq.append(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(int(vk_code), 0, 0, 0, 0))))
     seq.append(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(int(vk_code), 0, KEYEVENTF_KEYUP, 0, 0))))
@@ -194,7 +262,7 @@ def sendinput_key_chord(cua_mod: Any, key_spec: str) -> bool:
     return _send_inputs(seq)
 
 
-def sendinput_unicode_text(text: str) -> bool:
+def sendinput_unicode_text(text: str, shift_enter_newlines: bool = False) -> bool:
     if not text:
         return True
     if not is_live_win32():
@@ -203,8 +271,12 @@ def sendinput_unicode_text(text: str) -> bool:
     batch: list[_INPUT] = []
     for ch in normalized:
         if ch == "\n":
+            if shift_enter_newlines:
+                batch.append(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(VK_SHIFT, 0, 0, 0, 0))))
             batch.append(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(VK_RETURN, 0, 0, 0, 0))))
             batch.append(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(VK_RETURN, 0, KEYEVENTF_KEYUP, 0, 0))))
+            if shift_enter_newlines:
+                batch.append(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0, 0))))
             continue
         if ch == "\t":
             batch.append(_INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=_KEYBDINPUT(VK_TAB, 0, 0, 0, 0))))

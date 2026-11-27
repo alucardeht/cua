@@ -265,13 +265,26 @@ class LiveMacOSMcpIntegrationTests(unittest.TestCase):
             })
             self.assertIn("tier=file_not_found", bad_sf["result"]["content"][0]["text"])
 
+            # stroke with <2 points must fail fast with invalid_points without touching UI
+            bad_stroke = self._rpc(proc, 12, "tools/call", {
+                "name": "cua_act",
+                "arguments": {
+                    "window_id": wid,
+                    "actions": [{"type": "stroke", "points": [[100, 100]]}],
+                    "observe_after": False,
+                    "image": "never",
+                    "settle_ms": 0,
+                },
+            })
+            self.assertIn("tier=invalid_points", bad_stroke["result"]["content"][0]["text"])
+
             # Leading blank lines & spaces before JSON-RPC line must never crash Data slice indexing
-            proc.stdin.write("\n  \n" + json.dumps({"jsonrpc": "2.0", "id": 12, "method": "ping"}) + "\n")
+            proc.stdin.write("\n  \n" + json.dumps({"jsonrpc": "2.0", "id": 13, "method": "ping"}) + "\n")
             proc.stdin.flush()
             ping_resp = json.loads(proc.stdout.readline())
-            self.assertEqual(ping_resp["id"], 12)
+            self.assertEqual(ping_resp["id"], 13)
 
-            close = self._rpc(proc, 13, "tools/call", {
+            close = self._rpc(proc, 14, "tools/call", {
                 "name": "cua_close_stream",
                 "arguments": {"window_id": wid},
             })

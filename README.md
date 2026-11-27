@@ -142,11 +142,11 @@ Both `macos/cua_macos.swift` and `windows/cua_windows_mcp.py` identify as server
 ### Supported `cua_act` Actions
 
 - **Click / Hover / AX Action:** `{"click": "e4"}`, `{"type": "click", "id": "e4"}`, `{"type": "click", "query": "Save", "role": "button", "modifiers": ["cmd"]}`, `{"type": "click", "x": 320, "y": 180, "button": "right", "double": true}`, `{"type": "hover", "id": "e4"}`, `{"type": "ax_action", "id": "e4", "action": "AXScrollToVisible"}`
-- **Type / Set Value:** `{"type": "type", "id": "e2", "value": "Hello", "submit": true}` (focuses, clears by default, verifies full readback; pass `"clear": false` or `"append": true` to keep existing text)
+- **Type / Set Value:** `{"type": "type", "id": "e2", "value": "Hello", "submit": true}` (focuses, clears by default, verifies full readback; pass `"clear": false`, `"append": true`, or `"shift_enter_newlines": true` for chats where Enter sends)
 - **Dropdown Select:** `{"type": "select", "id": "e5", "option": "Programming"}`
-- **File Picker Select:** `{"type": "select_file", "path": "/abs/path/file.png", "id": "e6"}` (optional trigger `id`/`query`/`x`,`y`; drives native OS open dialog without clobbering the clipboard on macOS)
-- **Keyboard Shortcut:** `{"type": "key", "value": "cmd+l"}` (macOS) / `{"type": "key", "value": "ctrl+l"}` (Windows)
-- **Scroll & Drag:** `{"type": "scroll", "x": 400, "y": 300, "delta": -5, "dx": 0}`, `{"type": "drag", "from_x": 100, "from_y": 200, "to_x": 300, "to_y": 200}` (also supports `from_id`/`from_query`/`to_id`/`to_query` on macOS)
+- **File Picker Select:** `{"type": "select_file", "path": "/abs/path/file.png", "id": "e6"}` (optional trigger `id`/`query`/`x`,`y`; verifies dialog open/close and preserves clipboard on macOS)
+- **Keyboard Shortcut / Held Key:** `{"type": "key", "value": "cmd+l"}` (macOS) / `{"type": "key", "value": "ctrl+l"}` (Windows), with optional `"hold_ms": 300` for held game/tool keys
+- **Scroll, Drag & Continuous Stroke:** `{"type": "scroll", "x": 400, "y": 300, "delta": -5, "dx": 0}`, `{"type": "drag", "from_x": 100, "from_y": 200, "to_x": 300, "to_y": 200}` (also supports `from_id`/`from_query`/`to_id`/`to_query` across macOS and Windows), or `{"type": "stroke", "points": [[100, 100], [180, 140], [220, 220]], "closed": false}` (continuous multi-point path without lifting the mouse button; also supported via `drag.points`, with Raw Input / delta movement for 3D viewports and auto-image feedback on canvas apps)
 - **Wait & Capture:** `{"type": "wait_text", "query": "Confirm", "ms": 2500}`, `{"type": "wait_gone", "query": "Confirm", "ms": 2500}`, `{"type": "wait_change", "ms": 2500}`, `{"type": "wait_ms", "ms": 250}`, `{"type": "capture", "crop": [100, 100, 640, 360], "label": "Step 1"}` (combine with `collage_path` to stitch frames into one `<= 1536px` grid image)
 
 ### When to Use the CLI (`skills/computer-use/scripts/window_cua.py`)

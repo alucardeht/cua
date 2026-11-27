@@ -19,6 +19,7 @@ from win_input import (
     win32_background_click,
     win32_background_drag,
     win32_background_hover,
+    win32_background_path,
     win32_background_scroll,
     win32_background_type,
 )
@@ -29,6 +30,7 @@ from win_sendinput import (
     sendinput_click,
     sendinput_drag,
     sendinput_key_chord,
+    sendinput_path,
     sendinput_scroll,
     sendinput_unicode_text,
     wait_for_user_input_pause,
@@ -224,7 +226,7 @@ def _verify_toggle_or_tab(
 
 def _resolve_drag_endpoint(
     server: Any, wid: int, step: dict[str, Any], prefix: str, inv_sx: float, inv_sy: float
-) -> tuple[tuple[int, int] | None, bool]:
+) -> tuple[tuple[int, int] | None, bool, bool]:
     eid = step.get(f"{prefix}id") or step.get(f"{prefix}element")
     query = step.get(f"{prefix}query")
     role = step.get(f"{prefix}role")
@@ -239,14 +241,15 @@ def _resolve_drag_endpoint(
             nth=nth,
         )
         if m is None:
-            return (None, True)
-        return ((int(m["center"][0]), int(m["center"][1])), False)
+            return (None, True, True)
+        return ((int(m["center"][0]), int(m["center"][1])), False, True)
     if step.get(f"{prefix}x") is not None and step.get(f"{prefix}y") is not None:
         return (
             (int(round(float(step[f"{prefix}x"]) * inv_sx)), int(round(float(step[f"{prefix}y"]) * inv_sy))),
             False,
+            False,
         )
-    return ((0, 0), False)
+    return ((0, 0), False, False)
 
 
 def execute_batch(
@@ -398,6 +401,7 @@ def execute_batch(
         if kind == "key":
             key_spec = str(step.get("value") or step.get("key") or "")
             explicit_fg = bool(step.get("foreground", False))
+            hold_ms = max(0, min(3000, int(step.get("hold_ms") or 0)))
             key_ok, key_err_detail = _validate_windows_key_spec(server.cua, key_spec)
             if not key_ok:
                 entry = {"type": "key", "key": key_spec, "ok": False, "tier": "unknown_key"}
@@ -411,7 +415,7 @@ def execute_batch(
             if explicit_fg and allow_activate:
                 def _fg_key() -> bool:
                     try:
-                        return sendinput_key_chord(server.cua, key_spec)
+                        return sendinput_key_chord(server.cua, key_spec, hold_ms=hold_ms)
                     except Exception:
                         return False
 
@@ -423,7 +427,10 @@ def execute_batch(
             else:
                 prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
                 try:
-                    server.cua.dispatch_window_action(wid, {"type": "key", "key": key_spec})
+                    k_payload: dict[str, Any] = {"type": "key", "key": key_spec}
+                    if hold_ms > 0:
+                        k_payload["hold_ms"] = hold_ms
+                    server.cua.dispatch_window_action(wid, k_payload)
                     ok = True
                 except ValueError:
                     ok = False
@@ -483,9 +490,15 @@ def execute_batch(
                 if not _record({"type": "select_file", "path": raw_path, "ok": False, "tier": "file_not_found"}, step_idx):
                     break
                 continue
+            if _same_pid_other_window_yield(server.cua, wid, pid, focus_guard):
+                if not _record({"type": "select_file", "path": str(resolved), "ok": False, "tier": "yielded_user_active"}, step_idx):
+                    break
+                continue
+            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
             if matched is not None or (rx is not None and ry is not None):
+                _notify_overlay(rx, ry, click=True)
                 trig_ok = False
-                if matched is not None:
+                if matched is not None and server.uia.is_supported():
                     trig_ok, _ = server.uia.act(wid, eid=matched["id"], runtime_id=matched.get("runtime_id"), kind="click")
                 if not trig_ok and rx is not None and ry is not None:
                     try:
@@ -496,14 +509,19 @@ def execute_batch(
                 if trig_ok:
                     time.sleep(0.45)
             try:
-                server.cua.select_file_in_dialog(wid, str(resolved))
-                sf_ok, sf_tier = True, "tier1_select_file"
-                cache_dirty = True
+                sf_res = server.cua.select_file_in_dialog(wid, str(resolved))
+                if isinstance(sf_res, dict) and sf_res.get("dialog_closed") is False:
+                    sf_ok, sf_tier = False, "select_file_dialog_still_open"
+                else:
+                    sf_ok, sf_tier = True, "tier1_select_file"
+                    cache_dirty = True
             except Exception as exc:
+                focus_guard.restore_if_stolen(prev_fg, start_pos, wid, pid, server.cua)
                 sf_ok, sf_tier = False, "select_file_failed"
                 if not _record({"type": "select_file", "path": str(resolved), "ok": False, "tier": sf_tier, "detail": str(exc)[:120]}, step_idx):
                     break
                 continue
+            focus_guard.restore_if_stolen(prev_fg, start_pos, wid, pid, server.cua)
             if not _record({"type": "select_file", "path": str(resolved), "ok": sf_ok, "tier": sf_tier}, step_idx):
                 break
             continue
@@ -656,6 +674,7 @@ def execute_batch(
             act_name = str(step.get("action") or "AXPress")
             is_toggle_or_tab = _is_toggle_or_tab(matched)
             is_visual_canvas = len(server.cache.get_entries(wid)) < 3
+            is_coord_canvas_click = is_visual_canvas or (matched is None and has_explicit_coords)
             ok = False
             tier = "none"
 
@@ -696,7 +715,7 @@ def execute_batch(
                     elif u_ok:
                         _notify_overlay(rx, ry, click=True)
                         if u_res.get("is_toggle_or_tab") and kind == "click":
-                            before_sel = bool(u_res.get("selected")) if "before_selected" in u_res else bool(matched.get("selected"))
+                            before_sel = bool(u_res.get("before_selected")) if "before_selected" in u_res else bool(matched.get("selected"))
                             if u_res.get("changed") or _verify_toggle_or_tab(
                                 server, wid, matched, root_origin, before_sel, before_title, timeout_s=0.12
                             ):
@@ -712,8 +731,8 @@ def execute_batch(
                     tier = "yielded_user_active"
                 else:
                     _notify_overlay(rx, ry, click=True)
-                    # Only take pre/post PrintWindow digest + 80ms visual check on visual canvas/game surfaces (< 3 UIA controls)
-                    before_sig = quick_visual_digest(server.cua, wid) if (allow_activate and is_visual_canvas) else None
+                    # Take pre/post PrintWindow digest + 80ms visual check on visual canvas/game surfaces or coordinate-only canvas clicks
+                    before_sig = quick_visual_digest(server.cua, wid) if (allow_activate and is_coord_canvas_click) else None
                     live_before_sel = bool(matched.get("selected")) if matched is not None else False
                     if is_toggle_or_tab and matched is not None and is_live_win32() and hasattr(server.uia, "act_detailed") and server.uia.is_supported():
                         pre_st = server.uia.act_detailed(
@@ -737,7 +756,7 @@ def execute_batch(
                             ok = False
                             tier = "tier3_win32_unverified"
 
-                    if allow_activate and is_visual_canvas and (not ok or before_sig is not None):
+                    if allow_activate and is_coord_canvas_click and (not ok or before_sig is not None):
                         need_escalate = not ok
                         if ok and before_sig is not None and tier != "tier3_win32_verified":
                             time.sleep(0.08)
@@ -793,6 +812,7 @@ def execute_batch(
             should_append = bool(step.get("append", False))
             should_clear = bool(step.get("clear", not should_append))
             explicit_fg = bool(step.get("foreground", False))
+            shift_enter_newlines = bool(step.get("shift_enter_newlines", False))
             ok = False
             tier = "none"
             step_detail: str | None = None
@@ -812,7 +832,7 @@ def execute_batch(
                         time.sleep(0.025)
                         sendinput_key_chord(server.cua, "backspace")
                         time.sleep(0.025)
-                    typed = sendinput_unicode_text(text_val)
+                    typed = sendinput_unicode_text(text_val, shift_enter_newlines=shift_enter_newlines)
                     if typed and submit:
                         time.sleep(0.05)
                         sendinput_key_chord(server.cua, "return")
@@ -821,7 +841,7 @@ def execute_batch(
                 ok, aborted = run_tier4_foreground_assist(server.cua, wid, focus_guard, _fg_type)
                 tier = "aborted_user_active" if aborted else "tier4_foreground_type"
 
-            if not ok and not explicit_fg and not should_append and matched is not None and server.uia.is_supported():
+            if not ok and not explicit_fg and not should_append and not (shift_enter_newlines and "\n" in text_val) and matched is not None and server.uia.is_supported():
                 u_res = _uia_act_compat(
                     server.uia, wid, matched, kind="set_value", value=text_val, root_origin=root_origin
                 )
@@ -877,7 +897,16 @@ def execute_batch(
 
                     if not focus_blocked_clear:
                         try:
-                            win32_background_type(server.cua, wid, rx, ry, text_val, clear=should_clear, submit=submit)
+                            win32_background_type(
+                                server.cua,
+                                wid,
+                                rx,
+                                ry,
+                                text_val,
+                                clear=should_clear,
+                                submit=submit,
+                                shift_enter_newlines=shift_enter_newlines,
+                            )
                             ok = True
                             tier = "tier3_win32_text"
                         except Exception:
@@ -910,7 +939,16 @@ def execute_batch(
                                 rx, ry = _refresh_live_bounds(matched, rx, ry)
                                 try:
                                     win32_background_type(
-                                        server.cua, wid, rx, ry, text_val, clear=True, submit=False, chunk_size=8, inter_chunk_s=0.010
+                                        server.cua,
+                                        wid,
+                                        rx,
+                                        ry,
+                                        text_val,
+                                        clear=True,
+                                        submit=False,
+                                        chunk_size=8,
+                                        inter_chunk_s=0.010,
+                                        shift_enter_newlines=shift_enter_newlines,
                                     )
                                     verified, last_val = _poll_readback(8 if len(text_val) > 200 else 6)
                                 except Exception:
@@ -996,17 +1034,46 @@ def execute_batch(
                 break
             continue
 
-        if kind == "drag":
-            start_pt, start_missing = _resolve_drag_endpoint(server, wid, step, "from_", inv_sx, inv_sy)
-            end_pt, end_missing = _resolve_drag_endpoint(server, wid, step, "to_", inv_sx, inv_sy)
-            if start_missing or end_missing or start_pt is None or end_pt is None:
-                if not _record({"type": "drag", "ok": False, "tier": "target_not_found"}, step_idx):
+        if kind in {"drag", "stroke", "path"}:
+            points_rel: list[tuple[int, int]] = []
+            used_selector_endpoints = False
+            raw_points = step.get("points")
+            if isinstance(raw_points, list):
+                for item in raw_points:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        points_rel.append((int(round(float(item[0]) * inv_sx)), int(round(float(item[1]) * inv_sy))))
+                    elif isinstance(item, dict) and item.get("x") is not None and item.get("y") is not None:
+                        points_rel.append((int(round(float(item["x"]) * inv_sx)), int(round(float(item["y"]) * inv_sy))))
+                if bool(step.get("closed", False)) and len(points_rel) >= 2 and points_rel[-1] != points_rel[0]:
+                    points_rel.append(points_rel[0])
+                if len(points_rel) < 2:
+                    if not _record({"type": kind, "ok": False, "tier": "invalid_points"}, step_idx):
+                        break
+                    continue
+            elif kind in {"stroke", "path"}:
+                if not _record({"type": kind, "ok": False, "tier": "invalid_points"}, step_idx):
                     break
                 continue
+            else:
+                start_pt, start_missing, start_sel = _resolve_drag_endpoint(server, wid, step, "from_", inv_sx, inv_sy)
+                end_pt, end_missing, end_sel = _resolve_drag_endpoint(server, wid, step, "to_", inv_sx, inv_sy)
+                if start_missing or end_missing or start_pt is None or end_pt is None:
+                    if not _record({"type": kind, "ok": False, "tier": "target_not_found"}, step_idx):
+                        break
+                    continue
+                used_selector_endpoints = start_sel or end_sel
+                points_rel = [start_pt, end_pt]
+
+            start_pt = points_rel[0]
+            end_pt = points_rel[-1]
+            points_abs = [(root_x + px, root_y + py) for px, py in points_rel]
             button = str(step.get("button") or "left").lower()
-            steps_n = int(step.get("steps") or 10)
+            default_steps = 6 if len(points_rel) > 2 else 10
+            steps_n = int(step.get("steps_per_segment") or step.get("steps") or default_steps)
             modifiers = parse_modifiers(step)
             explicit_fg = bool(step.get("foreground", False))
+            is_visual_canvas = len(server.cache.get_entries(wid)) < 3
+            is_canvas_stroke = is_visual_canvas or (kind != "drag") or (not used_selector_endpoints)
             ok = False
             tier = "tier3_win32_drag"
             prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
@@ -1019,13 +1086,7 @@ def execute_batch(
                     server.cua,
                     wid,
                     focus_guard,
-                    lambda: sendinput_drag(
-                        (root_x + start_pt[0], root_y + start_pt[1]),
-                        (root_x + end_pt[0], root_y + end_pt[1]),
-                        button,
-                        steps_n,
-                        modifiers,
-                    ),
+                    lambda: sendinput_path(points_abs, button, steps_n, modifiers),
                 )
                 tier = "aborted_user_active" if aborted else "tier4_foreground_drag"
                 _notify_overlay(end_pt[0], end_pt[1], click=False)
@@ -1034,13 +1095,31 @@ def execute_batch(
                 tier = "yielded_user_active"
             else:
                 _notify_overlay(start_pt[0], start_pt[1], click=True)
+                before_sig = quick_visual_digest(server.cua, wid) if (allow_activate and is_canvas_stroke) else None
                 try:
-                    win32_background_drag(
-                        server.cua, wid, start_pt[0], start_pt[1], end_pt[0], end_pt[1], button, steps_n, modifiers
-                    )
+                    win32_background_path(server.cua, wid, points_rel, button, steps_n, modifiers)
                     ok = True
                 except Exception:
                     ok = False
+                if allow_activate and is_canvas_stroke and (not ok or before_sig is not None):
+                    need_escalate = not ok
+                    if ok and before_sig is not None:
+                        time.sleep(0.08)
+                        after_sig = quick_visual_digest(server.cua, wid)
+                        need_escalate = after_sig is not None and after_sig == before_sig
+                    if need_escalate:
+                        if is_user_hid_active(server.cua):
+                            ok = False
+                            tier = "aborted_user_active"
+                        elif is_live_win32():
+                            used_fg = True
+                            ok, aborted = run_tier4_foreground_assist(
+                                server.cua,
+                                wid,
+                                focus_guard,
+                                lambda: sendinput_path(points_abs, button, steps_n, modifiers),
+                            )
+                            tier = "aborted_user_active" if aborted else "tier4_foreground_canvas_drag"
                 _notify_overlay(end_pt[0], end_pt[1], click=False)
 
             if not used_fg and tier != "yielded_user_active":
@@ -1048,7 +1127,10 @@ def execute_batch(
             if ok:
                 cache_dirty = True
                 ax_fresh = False
-            if not _record({"type": "drag", "ok": ok, "tier": tier}, step_idx):
+            drag_log: dict[str, Any] = {"type": kind, "ok": ok, "tier": tier}
+            if ok and (kind != "drag" or not used_selector_endpoints):
+                drag_log["canvas_draw"] = True
+            if not _record(drag_log, step_idx):
                 break
             continue
 

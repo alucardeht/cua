@@ -850,6 +850,88 @@ class CuaWindowsMcpTests(unittest.TestCase):
         reset = server.cache.set_entries(4242, new_page, preserve_ids=True)
         self.assertEqual([e["id"] for e in reset], ["e1", "e2", "e3", "e4", "e5"])
 
+    def test_multipoint_stroke_canvas_auto_image_key_hold_and_shift_enter(self):
+        import win_sendinput
+
+        # Multi-point stroke sampler distributes evenly and enforces bounded total steps
+        poly = win_sendinput.build_stroke_samples([(0, 0), (100, 0), (100, 100)], steps_per_segment=4)
+        self.assertEqual(len(poly), 8)
+        self.assertEqual(poly[0], (25, 0))
+        self.assertEqual(poly[3], (100, 0))
+        self.assertEqual(poly[-1], (100, 100))
+
+        # Paint-like app with >3 toolbar controls still attaches inline screenshot after coordinate stroke
+        toolbar_items = [
+            {"role": "Button", "label": f"Brush{i}", "value": "", "bounds": [20 + 60 * i, 10, 50, 30], "enabled": True, "selected": False, "in_web_content": False, "is_tab": False}
+            for i in range(6)
+        ] + [
+            {"role": "Edit", "label": "Chat", "value": "", "bounds": [100, 600, 400, 40], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False}
+        ]
+        fake_cua = make_fake_cua_mod()
+        uia = FakeUIAWorker(items=toolbar_items)
+        server = win_mcp.CuaWindowsServer(cua_mod=fake_cua, uia_worker=uia)
+        server.handle_tool_call("cua_observe", {"window_id": 4242, "image": False})
+
+        # Invalid stroke (<2 points) fails fast with invalid_points
+        bad_stroke = server.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "stroke", "points": [[100, 100]]}], "observe_after": False, "settle_ms": 0},
+        )
+        self.assertIn("tier=invalid_points", bad_stroke["content"][0]["text"])
+
+        # Closed continuous stroke scales from coord_space, closes loop, and returns inline image under image=auto
+        ok_stroke = server.handle_tool_call(
+            "cua_act",
+            {
+                "window_id": 4242,
+                "actions": [{"type": "stroke", "points": [[100, 100], [200, 100], [200, 200]], "closed": True, "steps_per_segment": 4}],
+                "image": "auto",
+                "settle_ms": 0,
+            },
+        )
+        self.assertEqual(len(ok_stroke["content"]), 2)
+        self.assertEqual(ok_stroke["content"][1]["type"], "image")
+        stroke_dispatches = [a for _, a in fake_cua.dispatched if a.get("type") == "stroke"]
+        self.assertEqual(len(stroke_dispatches), 1)
+        pts = stroke_dispatches[0]["points"]
+        self.assertEqual(len(pts), 4)
+        self.assertEqual(pts[0], pts[-1])
+
+        # key hold_ms forwards hold duration
+        server.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "key", "value": "w", "hold_ms": 250}], "observe_after": False, "settle_ms": 0},
+        )
+        key_dispatches = [a for _, a in fake_cua.dispatched if a.get("type") == "key"]
+        self.assertEqual(key_dispatches[-1].get("hold_ms"), 250)
+
+        # type with shift_enter_newlines skips UIA ValuePattern and forwards flag for chat newlines
+        uia.calls.clear()
+        server.handle_tool_call(
+            "cua_act",
+            {
+                "window_id": 4242,
+                "actions": [{"type": "type", "query": "Chat", "value": "Line 1\nLine 2", "shift_enter_newlines": True}],
+                "observe_after": False,
+                "settle_ms": 0,
+            },
+        )
+        self.assertFalse(any(c[0] == "act" and c[3] == "set_value" for c in uia.calls))
+        type_dispatches = [a for _, a in fake_cua.dispatched if a.get("type") == "set_value"]
+        self.assertTrue(type_dispatches[-1].get("shift_enter_newlines"))
+
+        # select_file reports select_file_dialog_still_open when dialog fails to close
+        fake_cua.select_file_in_dialog = lambda wid, path: {"dialog_window_id": 900, "dialog_closed": False}
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "asset.png"
+            f.write_bytes(b"PNG")
+            stuck_sf = server.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "select_file", "path": str(f)}], "observe_after": False, "settle_ms": 0},
+            )
+            self.assertIn("tier=select_file_dialog_still_open", stuck_sf["content"][0]["text"])
+            self.assertIn("any_failed=True", stuck_sf["content"][0]["text"])
+
 
 @unittest.skipUnless(sys.platform == "win32", "Requires Windows desktop")
 class LiveWindowsMcpIntegrationTests(unittest.TestCase):

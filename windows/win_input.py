@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from win_sendinput import MOD_VK, VK_RETURN, VK_TAB, is_live_win32
+from win_sendinput import MOD_VK, VK_RETURN, VK_TAB, build_stroke_samples, is_live_win32
 
 
 WM_KEYDOWN = 0x0100
@@ -356,9 +356,12 @@ def win32_background_type(
     submit: bool,
     chunk_size: int = 16,
     inter_chunk_s: float = 0.004,
+    shift_enter_newlines: bool = False,
 ) -> bool:
     if not is_live_win32() or not hasattr(cua_mod, "_resolve_windows_target_point_full"):
         payload: dict[str, Any] = {"type": "set_value", "value": text, "clear": clear, "submit": submit}
+        if shift_enter_newlines:
+            payload["shift_enter_newlines"] = True
         if rx is not None and ry is not None:
             payload["x"] = int(rx)
             payload["y"] = int(ry)
@@ -387,8 +390,11 @@ def win32_background_type(
     sent_in_chunk = 0
     for ch in normalized:
         if ch == "\n":
-            user32.PostMessageW(msg_hwnd, WM_KEYDOWN, VK_RETURN, 0)
-            user32.PostMessageW(msg_hwnd, WM_KEYUP, VK_RETURN, 0)
+            if shift_enter_newlines and hasattr(cua_mod, "_send_windows_key_chord"):
+                cua_mod._send_windows_key_chord(user32, msg_hwnd, VK_RETURN, ["shift"], cls_name=cls_name)
+            else:
+                user32.PostMessageW(msg_hwnd, WM_KEYDOWN, VK_RETURN, 0)
+                user32.PostMessageW(msg_hwnd, WM_KEYUP, VK_RETURN, 0)
             sent_in_chunk = 0
             time.sleep(max(0.015, inter_chunk_s))
             continue
@@ -434,6 +440,63 @@ def win32_background_drag(
     hwnd = ctypes.wintypes.HWND(int(wid))
     msg_hwnd, _, _, _, _, _ = cua_mod._resolve_windows_target_point_full(user32, hwnd, int(fx), int(fy))
     _with_thread_modifiers(user32, msg_hwnd, modifiers, lambda: cua_mod.dispatch_window_action(wid, payload))
+    return True
+
+
+def win32_background_path(
+    cua_mod: Any,
+    wid: int,
+    points_rel: list[tuple[int, int]],
+    button: str,
+    steps_per_segment: int,
+    modifiers: list[str],
+) -> bool:
+    if len(points_rel) < 2:
+        return False
+    if len(points_rel) == 2:
+        return win32_background_drag(
+            cua_mod, wid, points_rel[0][0], points_rel[0][1], points_rel[1][0], points_rel[1][1], button, steps_per_segment, modifiers
+        )
+    if not is_live_win32() or not hasattr(cua_mod, "_resolve_windows_target_point_full"):
+        payload: dict[str, Any] = {
+            "type": "stroke",
+            "points": [[int(x), int(y)] for x, y in points_rel],
+            "button": button,
+            "steps_per_segment": max(1, min(40, int(steps_per_segment))),
+        }
+        if modifiers:
+            payload["modifiers"] = list(modifiers)
+        cua_mod.dispatch_window_action(wid, payload)
+        return True
+    user32 = ctypes.windll.user32
+    hwnd = ctypes.wintypes.HWND(int(wid))
+    fx, fy = int(points_rel[0][0]), int(points_rel[0][1])
+    msg_hwnd, cx0, cy0, sx0, sy0, _ = cua_mod._resolve_windows_target_point_full(user32, hwnd, fx, fy)
+    mod_mask = sum(_MOD_MK.get(m, 0) for m in modifiers)
+    if button == "right":
+        down, up, btn_mask = WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON
+    elif button == "middle":
+        down, up, btn_mask = WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON
+    else:
+        down, up, btn_mask = WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON
+    off_x, off_y = cx0 - fx, cy0 - fy
+    samples = build_stroke_samples([(int(x), int(y)) for x, y in points_rel], steps_per_segment=steps_per_segment)
+
+    def _post() -> None:
+        lp0 = cua_mod.pack_lparam(cx0, cy0)
+        user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, mod_mask, lp0)
+        time.sleep(0.018)
+        user32.PostMessageW(msg_hwnd, down, btn_mask | mod_mask, lp0)
+        time.sleep(0.020)
+        last_lp = lp0
+        for rx, ry in samples:
+            last_lp = cua_mod.pack_lparam(int(rx) + off_x, int(ry) + off_y)
+            user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, btn_mask | mod_mask, last_lp)
+            time.sleep(0.008)
+        time.sleep(0.022)
+        user32.PostMessageW(msg_hwnd, up, mod_mask, last_lp)
+
+    _with_thread_modifiers(user32, msg_hwnd, modifiers, _post)
     return True
 
 

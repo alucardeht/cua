@@ -82,7 +82,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {
                         "type": "object",
-                        "description": 'e.g. {"type":"click","id":"e4"} (optional modifiers, foreground) or {"type":"hover","id":"e4"} or {"type":"select","id":"e5","option":"Programming"} or {"type":"select_file","path":"C:\\\\path\\\\file.png","id":"e6"} (optional trigger id/query/x,y; drives native file dialog) or {"type":"type","id":"e2","value":"hi","submit":true} (already focuses and replaces field — do NOT prepend click+ctrl+a+Delete) or {"type":"key","value":"ctrl+l"} or {"type":"scroll","delta":-5,"dx":0} or {"type":"drag","from_x":100,"from_y":200,"to_x":300,"to_y":200} or {"type":"wait_text","query":"Confirm","ms":2500} or {"type":"wait_gone","query":"Confirm","ms":2500} or {"type":"wait_change","ms":2500} or {"type":"wait_ms","ms":500} or {"type":"capture","crop":[100,100,640,360],"label":"Step 1"}',
+                        "description": 'e.g. {"type":"click","id":"e4"} (optional modifiers, foreground) or {"type":"hover","id":"e4"} or {"type":"select","id":"e5","option":"Programming"} or {"type":"select_file","path":"C:\\\\path\\\\file.png","id":"e6"} (optional trigger id/query/x,y; drives native file dialog) or {"type":"type","id":"e2","value":"hi","submit":true} (already focuses and replaces field — pass append:true, clear:false, or shift_enter_newlines:true for chats) or {"type":"key","value":"ctrl+l","hold_ms":0} or {"type":"scroll","delta":-5,"dx":0} or {"type":"drag","from_x":100,"from_y":200,"to_x":300,"to_y":200} or {"type":"stroke","points":[[100,100],[180,140],[220,220]],"closed":false} (continuous multi-point path without lifting button; also works on drag.points) or {"type":"wait_text","query":"Confirm","ms":2500} or {"type":"wait_gone","query":"Confirm","ms":2500} or {"type":"wait_change","ms":2500} or {"type":"wait_ms","ms":500} or {"type":"capture","crop":[100,100,640,360],"label":"Step 1"}',
                     },
                 },
                 "observe_after": {"type": "boolean", "description": "Default true"},
@@ -375,6 +375,7 @@ class CuaWindowsServer:
                 "missing_option",
                 "missing_path",
                 "file_not_found",
+                "invalid_points",
                 "unknown_key",
                 "skipped_after_failure",
                 "user_switched_tab",
@@ -391,9 +392,13 @@ class CuaWindowsServer:
                 if ax_mode == "diff" or (ax_mode == "auto" and prev_entries and prev_title == title_after and not any_failed):
                     diff_body = format_ax_diff(prev_entries, entries, win_size=(bw, bh), coord_space=coord_space)
             ax_diff_unchanged = bool(diff_body is not None and ("(no AX changes)" in diff_body or "(no DOM changes)" in diff_body))
-            visual_mutating_kinds = {"click", "select", "key", "scroll", "drag", "ax_action", "hover", "select_file"}
+            visual_mutating_kinds = {"click", "select", "key", "scroll", "drag", "stroke", "path", "ax_action", "hover", "select_file"}
             had_mutating_step = any(
                 bool(item.get("ok")) and str(item.get("type") or "") in visual_mutating_kinds
+                for item in logs
+            )
+            had_canvas_draw = any(
+                bool(item.get("ok")) and (str(item.get("type") or "") in {"stroke", "path"} or bool(item.get("canvas_draw")))
                 for item in logs
             )
             zero_content_entries = (not entries) or (
@@ -401,7 +406,8 @@ class CuaWindowsServer:
             )
 
             need_image = observe_after and not is_tab_guard and (
-                image_policy == "always" or (image_policy == "auto" and (len(entries) < 3 or zero_content_entries or has_visual_failure))
+                image_policy == "always"
+                or (image_policy == "auto" and (len(entries) < 3 or zero_content_entries or has_visual_failure or had_canvas_draw))
             )
 
             content = []
