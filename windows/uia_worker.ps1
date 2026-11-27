@@ -528,6 +528,7 @@ function Invoke-ActOp($req) {
 while ($true) {
     $line = [Console]::In.ReadLine()
     if ($null -eq $line) { break }
+    $line = $line.TrimStart([char]0xFEFF)
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
     try {
         $req = $line | ConvertFrom-Json

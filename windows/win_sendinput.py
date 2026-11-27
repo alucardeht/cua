@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import sys
 import time
 from typing import Any, Callable

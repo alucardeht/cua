@@ -141,7 +141,7 @@ def render_cursor_frame_bgra(ripple_progress: float | None = None, canvas_size: 
     return bytes(out)
 
 
-def _configure_win32_overlay_prototypes(user32: Any, gdi32: Any, kernel32: Any) -> None:
+def _configure_win32_overlay_prototypes(user32: Any, gdi32: Any, kernel32: Any, dwmapi: Any = None) -> None:
     """Declare explicit 64-bit-safe argtypes and restype for all Win32 overlay calls."""
     hw = ctypes.wintypes.HWND
     hdc = ctypes.wintypes.HDC
@@ -236,6 +236,9 @@ def _configure_win32_overlay_prototypes(user32: Any, gdi32: Any, kernel32: Any) 
     gdi32.SelectObject.restype = hgdi
     gdi32.DeleteObject.argtypes = [hgdi]
     gdi32.DeleteObject.restype = bool_t
+    if dwmapi is not None and hasattr(dwmapi, "DwmGetWindowAttribute"):
+        dwmapi.DwmGetWindowAttribute.argtypes = [hw, dword_t, ctypes.c_void_p, dword_t]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 
 
 def _is_win32_point_visible_on_target(
@@ -245,6 +248,7 @@ def _is_win32_point_visible_on_target(
     abs_y: int,
     overlay_hwnd: int,
     bounds: tuple[int, int, int, int] | None = None,
+    dwmapi: Any = None,
 ) -> bool:
     """Return True only when target_wid is visible and (abs_x, abs_y) is not occluded by any window above it."""
     if bounds is not None:
@@ -261,7 +265,11 @@ def _is_win32_point_visible_on_target(
         if user32.GetWindowRect(t_hwnd, ctypes.byref(t_rect)):
             if not (t_rect.left <= abs_x <= t_rect.right and t_rect.top <= abs_y <= t_rect.bottom):
                 return False
-        dwmapi = getattr(ctypes.windll, "dwmapi", None)
+        if dwmapi is None and sys.platform == "win32":
+            try:
+                dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+            except Exception:
+                dwmapi = None
         cur = user32.GetWindow(t_hwnd, GW_HWNDPREV)
         steps = 0
         while cur and steps < 256:
@@ -369,10 +377,14 @@ class WinVirtualCursorOverlay:
         self._thread = None
 
     def _ui_loop(self) -> None:
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
-        kernel32 = ctypes.windll.kernel32
-        _configure_win32_overlay_prototypes(user32, gdi32, kernel32)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        except Exception:
+            dwmapi = None
+        _configure_win32_overlay_prototypes(user32, gdi32, kernel32, dwmapi)
         wndproc_t = ctypes.WINFUNCTYPE(
             ctypes.c_ssize_t, ctypes.wintypes.HWND, ctypes.c_uint32, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM
         )
@@ -503,7 +515,7 @@ class WinVirtualCursorOverlay:
                         _hide_overlay()
                     elif kind == "move":
                         tx, ty, is_click, target_wid, target_bounds = int(cmd[1]), int(cmd[2]), bool(cmd[3]), cmd[4], cmd[5]
-                        if not _is_win32_point_visible_on_target(user32, target_wid, tx, ty, int(hwnd), target_bounds):
+                        if not _is_win32_point_visible_on_target(user32, target_wid, tx, ty, int(hwnd), target_bounds, dwmapi=dwmapi):
                             _hide_overlay()
                             continue
 
@@ -562,7 +574,7 @@ class WinVirtualCursorOverlay:
                 now = time.monotonic()
                 while anim_steps and anim_steps[0][0] <= now:
                     _, ax, ay, fidx = anim_steps.pop(0)
-                    if bound_wid and not _is_win32_point_visible_on_target(user32, bound_wid, ax, ay, int(hwnd), bound_bounds):
+                    if bound_wid and not _is_win32_point_visible_on_target(user32, bound_wid, ax, ay, int(hwnd), bound_bounds, dwmapi=dwmapi):
                         if visible:
                             user32.ShowWindow(hwnd, SW_HIDE)
                             visible = False

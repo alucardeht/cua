@@ -118,7 +118,7 @@ class PersistentUIAWorker:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            encoding="utf-8-sig",
+            encoding="utf-8",
             errors="replace",
             bufsize=1,
         )
@@ -188,7 +188,7 @@ class PersistentUIAWorker:
                     line = q_out.get(timeout=self._timeout_s)
                     if line is None:
                         raise EOFError("UIA worker closed stdout")
-                    return json.loads(line)
+                    return json.loads(line.lstrip("\ufeff"))
                 except Exception:
                     self._cleanup_proc_locked()
                     if attempt == 1:

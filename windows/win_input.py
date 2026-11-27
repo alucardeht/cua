@@ -486,6 +486,18 @@ def resolve_windows_default_browser(cua_mod: Any | None = None) -> str:
     return "msedge"
 
 
+def _extract_window_id(res: Any) -> int | None:
+    if not isinstance(res, dict):
+        return None
+    wid = res.get("window_id")
+    if wid:
+        return int(wid)
+    nested = res.get("window")
+    if isinstance(nested, dict) and nested.get("window_id"):
+        return int(nested["window_id"])
+    return None
+
+
 def open_url_background(cua_mod: Any, url: str | None = None, app_hint: str | None = None) -> int | None:
     clean = (url or "").strip() or "about:blank"
     if any(ch in clean for ch in ("\r", "\n", "\x00")):
@@ -496,15 +508,11 @@ def open_url_background(cua_mod: Any, url: str | None = None, app_hint: str | No
         browser = (app_hint or "").strip() or resolve_windows_default_browser(cua_mod)
         try:
             res = cua_mod.open_browser_window(browser, url=clean, isolated=False)
-            if isinstance(res, dict) and res.get("window_id"):
-                return int(res["window_id"])
-            return None
+            return _extract_window_id(res)
         except Exception:
             if browser != "msedge":
                 res = cua_mod.open_browser_window("msedge", url=clean, isolated=False)
-                if isinstance(res, dict) and res.get("window_id"):
-                    return int(res["window_id"])
-                return None
+                return _extract_window_id(res)
             raise
     if sys.platform == "darwin":
         subprocess.run(["/usr/bin/open", "-g", clean], capture_output=True, timeout=10, check=False)

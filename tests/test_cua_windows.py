@@ -202,6 +202,15 @@ class CuaWindowsMcpTests(unittest.TestCase):
         self.assertFalse(nw_res["isError"])
         self.assertIn("new_window_id=7777", nw_res["content"][0]["text"])
 
+        orig_open_browser = cua_mod.open_browser_window
+        cua_mod.open_browser_window = lambda browser, url=None, isolated=False: {"window": {"window_id": 8888}}
+        try:
+            nw_nested = server.handle_tool_call("cua_windows", {"open_url": "https://example.org", "new_window": True})
+            self.assertFalse(nw_nested["isError"])
+            self.assertIn("new_window_id=8888", nw_nested["content"][0]["text"])
+        finally:
+            cua_mod.open_browser_window = orig_open_browser
+
         obs = server.handle_tool_call("cua_observe", {"window_id": 4242, "image": True, "max_edge": 1000})
         self.assertFalse(obs["isError"])
         self.assertEqual(len(obs["content"]), 2)
@@ -807,6 +816,7 @@ class LiveWindowsMcpIntegrationTests(unittest.TestCase):
             fg_during = cua_mod.get_foreground_window()
             self.assertEqual(fg_during, fg_before)
             wins = cua_mod.list_windows()
+            self.assertGreater(len(wins), 0)
             self.assertFalse(any("CuaWinOverlay" in str(w.get("title") or "") for w in wins))
             ov.hide_now()
             time.sleep(0.05)
