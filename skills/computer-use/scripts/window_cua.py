@@ -2229,8 +2229,8 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
         try:
             k_true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue").value
             if k_true:
+                # Start with AXManualAccessibility only to avoid Chromium/Blink AXMode::kComplete crashes
                 ax.AXUIElementSetAttributeValue(app_ref, h["cf_str"]("AXManualAccessibility"), k_true)
-                ax.AXUIElementSetAttributeValue(app_ref, h["cf_str"]("AXEnhancedUserInterface"), k_true)
         except Exception:
             pass
         chosen_win = h["pick_target_ax_window"](app_ref, win_x, win_y)

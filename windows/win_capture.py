@@ -93,6 +93,18 @@ def image_visual_digest(img: Image.Image) -> bytes:
     return hashlib.sha256(thumb.tobytes()).digest()
 
 
+def is_uniform_flat_image(img: Image.Image) -> bool:
+    """Detect nearly solid/blank or crashed renderer frames, ignoring thin outer borders."""
+    side = 32
+    raw = img.convert("L").resize((side, side)).tobytes()
+    inner = [raw[y * side + x] for y in range(3, side - 3) for x in range(3, side - 3)]
+    if not inner:
+        return False
+    med = sorted(inner)[len(inner) // 2]
+    near = sum(1 for px in inner if abs(px - med) <= 6)
+    return (near * 100) >= (len(inner) * 92)
+
+
 def encode_pil_to_jpeg(img: Image.Image, quality: int = 72) -> bytes:
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
@@ -106,7 +118,7 @@ def capture_jpeg_and_digest(
     crop: list[int] | None = None,
     save_path: str | None = None,
     target_coord_size: tuple[int, int] | None = None,
-) -> tuple[bytes, int, int, str, str | None]:
+) -> tuple[bytes, int, int, str, str | None, bytes, bool]:
     img = capture_prepared_pil(
         cua_mod,
         window_id,
@@ -116,6 +128,8 @@ def capture_jpeg_and_digest(
     )
     out_w, out_h = img.size
     rgb = img.convert("RGB")
+    visual_digest = image_visual_digest(rgb)
+    is_flat = is_uniform_flat_image(rgb)
     saved_resolved: str | None = None
     if save_path:
         dest = Path(save_path).expanduser().resolve()
@@ -125,7 +139,7 @@ def capture_jpeg_and_digest(
         else:
             rgb.save(dest, format="JPEG", quality=85, optimize=True)
         saved_resolved = str(dest)
-    return (encode_pil_to_jpeg(rgb, quality=72), out_w, out_h, "printwindow", saved_resolved)
+    return (encode_pil_to_jpeg(rgb, quality=72), out_w, out_h, "printwindow", saved_resolved, visual_digest, is_flat)
 
 
 def quick_visual_digest(cua_mod: Any, window_id: int) -> bytes | None:

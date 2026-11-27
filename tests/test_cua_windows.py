@@ -739,9 +739,23 @@ class CuaWindowsMcpTests(unittest.TestCase):
             self.assertEqual(rc, 0)
 
     def test_visual_change_detection_on_empty_ax_diff(self):
+        from PIL import ImageDraw
+
         fake_cua = make_fake_cua_mod()
-        frame_color = [(30, 40, 50)]
-        fake_cua._capture_window_image = lambda wid: Image.new("RGB", (1280, 720), frame_color[0])
+        show_popover = [False]
+
+        def _render_ui(wid):
+            img = Image.new("RGBA", (1280, 720), (245, 247, 250, 255))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([80, 90, 320, 140], fill=(32, 92, 210, 255), outline=(18, 52, 130, 255), width=2)
+            draw.text((110, 108), "Actions", fill=(255, 255, 255, 255))
+            draw.rectangle([80, 180, 960, 560], fill=(255, 255, 255, 255), outline=(205, 212, 224, 255), width=2)
+            if show_popover[0]:
+                draw.rectangle([100, 145, 360, 310], fill=(28, 34, 46, 255), outline=(0, 190, 240, 255), width=2)
+                draw.text((120, 175), "Export CSV", fill=(245, 248, 252, 255))
+            return img
+
+        fake_cua._capture_window_image = _render_ui
         items = [
             {"role": "Button", "label": "Actions", "value": "", "bounds": [100, 100, 120, 32], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False},
             {"role": "Button", "label": "Filter", "value": "", "bounds": [240, 100, 100, 32], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False},
@@ -749,11 +763,11 @@ class CuaWindowsMcpTests(unittest.TestCase):
         ]
         server = win_mcp.CuaWindowsServer(cua_mod=fake_cua, uia_worker=FakeUIAWorker(items=items))
 
-        # Initial observe records baseline 64x64 visual digest
+        # Initial observe records baseline 64x64 pre-JPEG visual digest
         obs = server.handle_tool_call("cua_observe", {"window_id": 4242, "image": True})
         self.assertEqual(len(obs["content"]), 2)
 
-        # Click producing empty AX diff AND identical pixels must keep image omitted
+        # Click producing empty AX diff AND identical patterned RGBA UI must keep image omitted (no raw-vs-JPEG false positive)
         act_same = server.handle_tool_call(
             "cua_act",
             {"window_id": 4242, "actions": [{"type": "click", "id": "e1"}], "image": "auto", "settle_ms": 0},
@@ -762,8 +776,8 @@ class CuaWindowsMcpTests(unittest.TestCase):
         self.assertIn("image=omitted", act_same["content"][0]["text"])
         self.assertNotIn("visual_changed=true", act_same["content"][0]["text"])
 
-        # Click producing empty AX diff while pixels actually changed (e.g. unexposed popover) must attach JPEG + visual_changed=true
-        frame_color[0] = (235, 240, 245)
+        # Click producing empty AX diff while pixels actually changed (unexposed popover) must attach JPEG + visual_changed=true
+        show_popover[0] = True
         act_changed = server.handle_tool_call(
             "cua_act",
             {"window_id": 4242, "actions": [{"type": "click", "id": "e1"}], "image": "auto", "settle_ms": 0},
@@ -772,6 +786,69 @@ class CuaWindowsMcpTests(unittest.TestCase):
         self.assertEqual(act_changed["content"][1]["type"], "image")
         self.assertIn("visual_changed=true", act_changed["content"][0]["text"])
         self.assertIn("(no AX changes)", act_changed["content"][0]["text"])
+
+        # Repeating click with popover still open (pixels now identical to updated baseline) must omit image again
+        act_still = server.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "click", "id": "e1"}], "image": "auto", "settle_ms": 0},
+        )
+        self.assertEqual(len(act_still["content"]), 1)
+        self.assertIn("image=omitted", act_still["content"][0]["text"])
+        self.assertNotIn("visual_changed=true", act_still["content"][0]["text"])
+
+    def test_select_file_flat_crash_warning_and_spa_id_reset(self):
+        fake_cua = make_fake_cua_mod()
+        selected_files = []
+        fake_cua.select_file_in_dialog = lambda wid, path: selected_files.append((int(wid), str(path)))
+        # Flat gray image with thin scrollbar border -> crashed/blank renderer frame
+        flat_im = Image.new("RGB", (640, 400), (118, 118, 118))
+        for y in range(400):
+            flat_im.putpixel((639, y), (20, 20, 20))
+        fake_cua._capture_window_image = lambda wid: flat_im
+        server = win_mcp.CuaWindowsServer(cua_mod=fake_cua, uia_worker=FakeUIAWorker(items=[]))
+
+        obs_flat = server.handle_tool_call("cua_observe", {"window_id": 4242, "image": True})
+        self.assertIn("renderer_crashed_or_blank=true", obs_flat["content"][0]["text"])
+        self.assertIn("--- RENDERER WARNING ---", obs_flat["content"][0]["text"])
+
+        # select_file with missing path fails fast without touching dialog
+        bad_sf = server.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "select_file", "path": "/tmp/__no_such_cua_file__.png"}], "observe_after": False, "settle_ms": 0},
+        )
+        self.assertIn("tier=file_not_found", bad_sf["content"][0]["text"])
+        self.assertEqual(selected_files, [])
+
+        # select_file with existing file delegates cleanly to select_file_in_dialog
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "cover.png"
+            f.write_bytes(b"PNG")
+            ok_sf = server.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "select_file", "path": str(f)}], "observe_after": False, "settle_ms": 0},
+            )
+            self.assertIn("tier=tier1_select_file", ok_sf["content"][0]["text"])
+            self.assertEqual(len(selected_files), 1)
+            self.assertEqual(selected_files[0][1], str(f.resolve()))
+
+        # ElementCache resets IDs back to e1..eN on SPA screen turnover (<20% non-tab overlap)
+        tab = {"role": "TabItem", "label": "Amazon", "value": "", "bounds": [10, 10, 80, 24], "enabled": True, "selected": True, "in_web_content": False, "is_tab": True}
+        old_page = [tab] + [
+            {"role": "Button", "label": f"Old{i}", "value": "", "bounds": [100 * i, 100, 80, 30], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False}
+            for i in range(1, 5)
+        ]
+        server.cache.set_entries(4242, old_page, preserve_ids=False)
+        small_edit = old_page[:-1] + [
+            {"role": "Button", "label": "Added", "value": "", "bounds": [500, 100, 80, 30], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False}
+        ]
+        kept = server.cache.set_entries(4242, small_edit, preserve_ids=True)
+        self.assertEqual(next(e["id"] for e in kept if e["label"] == "Old2"), "e3")
+        new_page = [tab] + [
+            {"role": "Button", "label": f"New{i}", "value": "", "bounds": [100 * i, 100, 80, 30], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False}
+            for i in range(1, 5)
+        ]
+        reset = server.cache.set_entries(4242, new_page, preserve_ids=True)
+        self.assertEqual([e["id"] for e in reset], ["e1", "e2", "e3", "e4", "e5"])
 
 
 @unittest.skipUnless(sys.platform == "win32", "Requires Windows desktop")

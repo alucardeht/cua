@@ -829,6 +829,36 @@ private final class CaptureManager: @unchecked Sendable {
         return hash
     }
 
+    /// Detects flat/solid blank or crashed renderer tabs (ignoring thin outer window/scrollbar borders).
+    func isUniformFlatFrame(_ rawCG: CGImage) -> Bool {
+        let side = 32
+        var gray = [UInt8](repeating: 0, count: side * side)
+        guard let cs = CGColorSpace(name: CGColorSpace.linearGray),
+              let ctx = CGContext(data: &gray, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side, space: cs, bitmapInfo: 0) else {
+            return false
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(rawCG, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var inner: [UInt8] = []
+        inner.reserveCapacity(26 * 26)
+        for y in 3..<(side - 3) {
+            let rowOff = y * side
+            for x in 3..<(side - 3) {
+                inner.append(gray[rowOff + x])
+            }
+        }
+        guard !inner.isEmpty else { return false }
+        let sorted = inner.sorted()
+        let median = Int(sorted[sorted.count / 2])
+        var nearCount = 0
+        for px in inner {
+            if abs(Int(px) - median) <= 6 {
+                nearCount += 1
+            }
+        }
+        return (nearCount * 100) >= (inner.count * 92)
+    }
+
     func recordObservedRoiHash(windowID: Int, cg: CGImage) {
         guard let h = hashCGImage64x64(cg) else { return }
         lock.lock()
@@ -972,8 +1002,9 @@ private final class AXEnablementCache: @unchecked Sendable {
         if already {
             return false
         }
+        // Start with AXManualAccessibility only: avoids Chromium/Blink AXMode::kComplete (kInlineTextBoxes)
+        // renderer CHECK crashes on heavy SPAs; AXEnhancedUserInterface is applied only if the tree stays empty.
         _ = AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        _ = AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         return true
     }
 
@@ -1020,44 +1051,99 @@ private final class AXCache: @unchecked Sendable {
 
         if preserveIDs, let prev = entriesByWindow[windowID], !prev.isEmpty {
             var prevBuckets: [String: [String]] = [:]
+            var prevNonTabCounts: [String: Int] = [:]
             for old in prev {
-                prevBuckets[Self.stableKey(old), default: []].append(old.id)
+                let k = Self.stableKey(old)
+                prevBuckets[k, default: []].append(old.id)
+                if !old.isTab {
+                    prevNonTabCounts[k, default: 0] += 1
+                }
             }
-            var nextNum = max(nextIdByWindow[windowID] ?? (prev.count + 1), prev.count + 1)
-            var usedIDs: Set<String> = []
-            for item in rawEntries {
+            let nonTabRaw = rawEntries.filter { !$0.isTab }
+            let overlapSample = nonTabRaw.isEmpty ? rawEntries : nonTabRaw
+            var sampleCounts = nonTabRaw.isEmpty ? prevBuckets.mapValues { $0.count } : prevNonTabCounts
+            var matchedOverlap = 0
+            for item in overlapSample {
                 let k = Self.stableKey(item)
-                let chosenID: String
-                if var bucket = prevBuckets[k], !bucket.isEmpty {
-                    let cand = bucket.removeFirst()
-                    prevBuckets[k] = bucket
-                    if !usedIDs.contains(cand) {
-                        chosenID = cand
+                if let avail = sampleCounts[k], avail > 0 {
+                    matchedOverlap += 1
+                    sampleCounts[k] = avail - 1
+                }
+            }
+            let prevNextNum = max(nextIdByWindow[windowID] ?? (prev.count + 1), prev.count + 1)
+            let screenTurnedOver = (overlapSample.count >= 4 && matchedOverlap * 5 < overlapSample.count)
+                || (prevNextNum > 999 && overlapSample.count >= 4 && matchedOverlap * 2 < overlapSample.count)
+
+            if !screenTurnedOver {
+                var nextNum = prevNextNum
+                var usedIDs: Set<String> = []
+                var preAssigned: [String?] = Array(repeating: nil, count: rawEntries.count)
+                for (idx, item) in rawEntries.enumerated() {
+                    let k = Self.stableKey(item)
+                    if var bucket = prevBuckets[k], !bucket.isEmpty {
+                        let cand = bucket.removeFirst()
+                        prevBuckets[k] = bucket
+                        if !usedIDs.contains(cand) {
+                            preAssigned[idx] = cand
+                            usedIDs.insert(cand)
+                        }
+                    }
+                }
+                var freeCursor = 1
+                for (idx, item) in rawEntries.enumerated() {
+                    let chosenID: String
+                    if let kept = preAssigned[idx] {
+                        chosenID = kept
+                    } else if nextNum > 600 {
+                        while usedIDs.contains("e\(freeCursor)") {
+                            freeCursor += 1
+                        }
+                        chosenID = "e\(freeCursor)"
+                        usedIDs.insert(chosenID)
+                        freeCursor += 1
                     } else {
+                        while usedIDs.contains("e\(nextNum)") {
+                            nextNum += 1
+                        }
                         chosenID = "e\(nextNum)"
+                        usedIDs.insert(chosenID)
                         nextNum += 1
                     }
-                } else {
-                    chosenID = "e\(nextNum)"
-                    nextNum += 1
+                    numbered.append(AXElemEntry(
+                        id: chosenID,
+                        element: item.element,
+                        role: item.role,
+                        subrole: item.subrole,
+                        title: item.title,
+                        value: item.value,
+                        rect: item.rect,
+                        enabled: item.enabled,
+                        selected: item.selected,
+                        inWebArea: item.inWebArea,
+                        isTab: item.isTab,
+                        actions: item.actions
+                    ))
                 }
-                usedIDs.insert(chosenID)
-                numbered.append(AXElemEntry(
-                    id: chosenID,
-                    element: item.element,
-                    role: item.role,
-                    subrole: item.subrole,
-                    title: item.title,
-                    value: item.value,
-                    rect: item.rect,
-                    enabled: item.enabled,
-                    selected: item.selected,
-                    inWebArea: item.inWebArea,
-                    isTab: item.isTab,
-                    actions: item.actions
-                ))
+                nextIdByWindow[windowID] = nextNum
+            } else {
+                for (i, item) in rawEntries.enumerated() {
+                    numbered.append(AXElemEntry(
+                        id: "e\(i + 1)",
+                        element: item.element,
+                        role: item.role,
+                        subrole: item.subrole,
+                        title: item.title,
+                        value: item.value,
+                        rect: item.rect,
+                        enabled: item.enabled,
+                        selected: item.selected,
+                        inWebArea: item.inWebArea,
+                        isTab: item.isTab,
+                        actions: item.actions
+                    ))
+                }
+                nextIdByWindow[windowID] = rawEntries.count + 1
             }
-            nextIdByWindow[windowID] = nextNum
         } else {
             for (i, item) in rawEntries.enumerated() {
                 numbered.append(AXElemEntry(
@@ -4913,7 +4999,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
 
         let hasTargetSelector = (eid != nil && !eid!.isEmpty) || (query != nil && !query!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         let requireTarget: Set<String> = ["click", "ax_action", "select"]
-        let targetedKinds: Set<String> = ["click", "ax_action", "type", "set_value", "hover", "move", "select"]
+        let targetedKinds: Set<String> = ["click", "ax_action", "type", "set_value", "hover", "move", "select", "select_file"]
         if targetedKinds.contains(kind) && ((hasTargetSelector && matched == nil && !hasExplicitCoords) || (requireTarget.contains(kind) && matched == nil && !hasExplicitCoords)) {
             if !appendStepLog(["type": kind, "ok": false, "tier": "target_not_found"], stepIndex: stepIdx) { break }
             continue
@@ -4952,6 +5038,98 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             let r = currentRelRect(for: m)
             relX = Double(r.midX)
             relY = Double(r.midY)
+        }
+
+        if kind == "select_file" {
+            axFresh = false
+            let rawPath = ((step["path"] as? String) ?? (step["value"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawPath.isEmpty {
+                if !appendStepLog(["type": "select_file", "ok": false, "tier": "missing_path"], stepIndex: stepIdx) { break }
+                continue
+            }
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            let absPath = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: absPath, isDirectory: &isDir), !isDir.boolValue else {
+                if !appendStepLog(["type": "select_file", "path": absPath, "ok": false, "tier": "file_not_found"], stepIndex: stepIdx) { break }
+                continue
+            }
+
+            func hasOpenFileSheet() -> Bool {
+                let appElem = AXUIElementCreateApplication(winInfo.pid)
+                AXUIElementSetMessagingTimeout(appElem, 0.35)
+                let wins = collectAXWindows(appElem: appElem)
+                for w in wins {
+                    let sub = copyAXString(w, kAXSubroleAttribute)
+                    let roleW = copyAXString(w, kAXRoleAttribute)
+                    if sub == "AXDialog" || sub == "AXSystemDialog" || roleW == "AXSheet" {
+                        return true
+                    }
+                    if let ch = copyAXAttr(w, kAXChildrenAttribute) as? [AXUIElement] {
+                        for c in ch.prefix(12) {
+                            if copyAXString(c, kAXRoleAttribute) == "AXSheet" {
+                                return true
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+
+            if matched != nil || (relX != nil && relY != nil) {
+                var trigClicked = false
+                if let m = matched, getMatchedActions().contains("AXPress") {
+                    if let rx = relX, let ry = relY {
+                        let absVis = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
+                        VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: matched), effect: .leftClick)
+                    }
+                    trigClicked = (AXUIElementPerformAction(m.element, "AXPress" as CFString) == .success)
+                }
+                if !trigClicked, let rx = relX, let ry = relY {
+                    if !acquireBatchFocus() {
+                        if !appendStepLog(["type": "select_file", "path": absPath, "ok": false, "tier": "yielded_user_active"], stepIndex: stepIdx) { break }
+                        continue
+                    }
+                    let absVis = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
+                    VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: matched), effect: .leftClick)
+                    if skyLightBackgroundClick(winInfo: winInfo, relPoint: CGPoint(x: rx, y: ry), manageFocus: false, sendPrimer: !windowPrimed) {
+                        windowPrimed = true
+                        trigClicked = true
+                    }
+                }
+                let sheetDeadline = Date().addingTimeInterval(2.5)
+                usleep(280_000)
+                while Date() < sheetDeadline {
+                    if hasOpenFileSheet() { break }
+                    usleep(90_000)
+                }
+            }
+
+            releaseBatchFocus()
+            let res = runTier4ForegroundAssist(winInfo: winInfo) {
+                guard postKeyChordBackground(winInfo: winInfo, spec: "cmd+shift+g", globalHID: true, manageFocus: false) else {
+                    return false
+                }
+                usleep(320_000)
+                guard postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: absPath, globalHID: true, chunkUnits: 16, interChunkUs: 3_000) else {
+                    return false
+                }
+                usleep(180_000)
+                guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
+                    return false
+                }
+                usleep(380_000)
+                guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
+                    return false
+                }
+                usleep(320_000)
+                return true
+            }
+            let sfOk = res.ok
+            let sfTier = res.userActiveAborted ? "aborted_user_active" : (res.ok ? "tier4_select_file" : "tier4_select_file_failed")
+            if sfOk { cacheDirty = true }
+            if !appendStepLog(["type": "select_file", "path": absPath, "ok": sfOk, "tier": sfTier], stepIndex: stepIdx) { break }
+            continue
         }
 
         if kind == "select" {
@@ -6202,11 +6380,15 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         var content: [[String: Any]] = []
 
         var imgInfo = "image=skipped"
+        var obsFlatFrame = false
         if needCapture {
             if let (jpegData, iw, ih, srcKind, outCG) = captureBox.value {
                 if reqCrop == nil {
                     coordSpace = CGSize(width: iw, height: ih)
                     CaptureManager.shared.recordObservedRoiHash(windowID: wid, cg: outCG)
+                    if wantAX && (entries.isEmpty || entries.allSatisfy({ $0.isTab })) {
+                        obsFlatFrame = CaptureManager.shared.isUniformFlatFrame(outCG)
+                    }
                 }
                 imgInfo = "image=\(iw)x\(ih) jpeg_bytes=\(jpegData.count) src=\(srcKind)"
                 if let sp = savePath, !sp.isEmpty {
@@ -6233,8 +6415,10 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let shortObsTitle = String(obsTitle.prefix(64))
         AXCache.shared.setLastTitle(windowID: wid, title: shortObsTitle)
         VirtualCursorOverlay.shared.syncWindowTitle(windowID: wid, title: obsTitle)
-        let header = "wid=\(wid) app=\"\(winInfo.appName)\" title=\"\(shortObsTitle)\" size=\(Int(winInfo.bounds.width))x\(Int(winInfo.bounds.height)) coord_space=\(Int(coordSpace.width))x\(Int(coordSpace.height)) ax_count=\(entries.count) \(imgInfo) latency_ms=\(String(format: "%.1f", ms))"
-        let body = wantAX ? (header + "\n" + formatAXLines(entries, winBounds: winInfo.bounds, coordSpace: coordSpace)) : header
+        let crashTag = obsFlatFrame ? " renderer_crashed_or_blank=true" : ""
+        let header = "wid=\(wid) app=\"\(winInfo.appName)\" title=\"\(shortObsTitle)\" size=\(Int(winInfo.bounds.width))x\(Int(winInfo.bounds.height)) coord_space=\(Int(coordSpace.width))x\(Int(coordSpace.height)) ax_count=\(entries.count) \(imgInfo)\(crashTag) latency_ms=\(String(format: "%.1f", ms))"
+        let crashHint = obsFlatFrame ? "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame (likely browser renderer crash or unloaded tab). Avoid repeating the same failing sequence more than twice; reload once or switch browsers." : ""
+        let body = wantAX ? (header + crashHint + "\n" + formatAXLines(entries, winBounds: winInfo.bounds, coordSpace: coordSpace)) : header
         content.insert(["type": "text", "text": body], at: 0)
         return ["content": content, "isError": false]
 
@@ -6300,7 +6484,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let headerTitle = ((observeAfter && !isTabSwitchedGuard) ? AXCache.shared.getLastWalkedTitle(windowID: wid) : nil) ?? (!winAfter.title.isEmpty ? winAfter.title : nil) ?? freshAXWindowTitle(winInfo: winAfter) ?? winAfter.title
         let shortTitle = String(headerTitle.prefix(64))
         var coordSpace = computeCoordSpace(winBounds: winAfter.bounds, maxEdge: maxEdge)
-        let nonVisualFailTiers: Set<String> = ["target_not_found", "missing_query", "missing_option", "unknown_key", "skipped_after_failure", "user_switched_tab", "yielded_user_active", "aborted_user_active"]
+        let nonVisualFailTiers: Set<String> = ["target_not_found", "missing_query", "missing_option", "missing_path", "file_not_found", "unknown_key", "skipped_after_failure", "user_switched_tab", "yielded_user_active", "aborted_user_active"]
         let anyFailed = logs.contains { ($0["ok"] as? Bool) == false }
         let hasVisualFailure = logs.contains {
             (($0["ok"] as? Bool) == false) && !nonVisualFailTiers.contains(($0["tier"] as? String) ?? "")
@@ -6308,20 +6492,25 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let canDiff = observeAfter && !isTabSwitchedGuard && ((axMode == "diff") || (axMode == "auto" && !prevEntries.isEmpty && prevTitle == shortTitle && !anyFailed))
         let diffTextOpt: String? = canDiff ? formatAXDiff(prev: prevEntries, curr: entries, winBounds: winAfter.bounds, coordSpace: coordSpace) : nil
         let axDiffUnchanged = (diffTextOpt != nil && diffTextOpt!.contains("(no DOM changes)"))
-        let visualMutatingKinds: Set<String> = ["click", "select", "key", "scroll", "drag", "ax_action", "hover"]
+        let visualMutatingKinds: Set<String> = ["click", "select", "key", "scroll", "drag", "ax_action", "hover", "select_file"]
         let hadMutatingStep = logs.contains { l in
             ((l["ok"] as? Bool) == true) && visualMutatingKinds.contains((l["type"] as? String) ?? "")
         }
+        let zeroContentEntries = entries.isEmpty || (entries.allSatisfy({ $0.isTab }) && prevEntries.contains(where: { !$0.isTab }))
 
-        let needImage = observeAfter && !isTabSwitchedGuard && (imagePolicy == "always" || (imagePolicy == "auto" && (entries.count < 3 || hasVisualFailure)))
+        let needImage = observeAfter && !isTabSwitchedGuard && (imagePolicy == "always" || (imagePolicy == "auto" && (entries.count < 3 || zeroContentEntries || hasVisualFailure)))
 
         var content: [[String: Any]] = []
         var imgInfo = "image=omitted"
         var visualChangedTag = ""
+        var actFlatFrame = false
         if needImage {
             if let (jpegData, iw, ih, srcKind, outCG) = CaptureManager.shared.captureJPEG(windowID: winAfter.windowID, maxEdge: maxEdge, quality: 0.72, preferCachedMaxAgeMs: 25.0, targetCoordSize: coordSpace, expectedSize: winAfter.bounds.size) {
                 coordSpace = CGSize(width: iw, height: ih)
                 CaptureManager.shared.recordObservedRoiHash(windowID: wid, cg: outCG)
+                if zeroContentEntries {
+                    actFlatFrame = CaptureManager.shared.isUniformFlatFrame(outCG)
+                }
                 imgInfo = "image=\(iw)x\(ih) src=\(srcKind)"
                 content.append([
                     "type": "image",
@@ -6376,7 +6565,11 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
             }
             return base
         }.joined(separator: "\n")
-        var textOut = "wid=\(wid) title=\"\(shortTitle)\" coord_space=\(Int(coordSpace.width))x\(Int(coordSpace.height)) executed=\(logs.count) any_failed=\(anyFailed) \(imgInfo)\(visualChangedTag)\(collageInfo) latency_ms=\(String(format: "%.1f", ms))\n\(logsText)"
+        let actCrashTag = actFlatFrame ? " renderer_crashed_or_blank=true" : ""
+        var textOut = "wid=\(wid) title=\"\(shortTitle)\" coord_space=\(Int(coordSpace.width))x\(Int(coordSpace.height)) executed=\(logs.count) any_failed=\(anyFailed) \(imgInfo)\(visualChangedTag)\(actCrashTag)\(collageInfo) latency_ms=\(String(format: "%.1f", ms))\n\(logsText)"
+        if actFlatFrame {
+            textOut += "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame (likely browser renderer crash or unloaded tab). Avoid repeating the same failing sequence more than twice; reload once or switch browsers."
+        }
         if isTabSwitchedGuard {
             let expectedTab = prevTitle ?? ""
             textOut += "\n--- TAB GUARD ---\nActive browser tab changed from \"\(expectedTab)\" to \"\(shortTitle)\". Yielded without sending input; re-observe or open a dedicated browser window (new_window: true)."
@@ -6444,7 +6637,7 @@ private let mcpToolsSchema: [[String: Any]] = [
                     "type": "array",
                     "items": [
                         "type": "object",
-                        "description": "e.g. {\"type\":\"click\",\"id\":\"e4\"} (optional modifiers, foreground) or {\"type\":\"hover\",\"id\":\"e4\"} or {\"type\":\"select\",\"id\":\"e5\",\"option\":\"Programming\"} or {\"type\":\"type\",\"id\":\"e2\",\"value\":\"hi\",\"submit\":true} (already focuses, clears by default, and verifies text — do NOT prepend click+cmd+a+Delete; pass append:true or clear:false to keep text) or {\"type\":\"key\",\"value\":\"cmd+l\"} or {\"type\":\"scroll\",\"delta\":-5,\"dx\":0} or {\"type\":\"drag\",\"from_x\":100,\"from_y\":200,\"to_x\":300,\"to_y\":200} or {\"type\":\"wait_text\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_gone\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_change\",\"ms\":2500} or {\"type\":\"wait_ms\",\"ms\":500} or {\"type\":\"capture\",\"crop\":[100,100,640,360],\"label\":\"Step 1\"}"
+                        "description": "e.g. {\"type\":\"click\",\"id\":\"e4\"} (optional modifiers, foreground) or {\"type\":\"hover\",\"id\":\"e4\"} or {\"type\":\"select\",\"id\":\"e5\",\"option\":\"Programming\"} or {\"type\":\"select_file\",\"path\":\"/abs/path/file.png\",\"id\":\"e6\"} (optional trigger id/query/x,y; drives native file picker without touching clipboard) or {\"type\":\"type\",\"id\":\"e2\",\"value\":\"hi\",\"submit\":true} (already focuses, clears by default, and verifies text — do NOT prepend click+cmd+a+Delete; pass append:true or clear:false to keep text) or {\"type\":\"key\",\"value\":\"cmd+l\"} or {\"type\":\"scroll\",\"delta\":-5,\"dx\":0} or {\"type\":\"drag\",\"from_x\":100,\"from_y\":200,\"to_x\":300,\"to_y\":200} or {\"type\":\"wait_text\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_gone\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_change\",\"ms\":2500} or {\"type\":\"wait_ms\",\"ms\":500} or {\"type\":\"capture\",\"crop\":[100,100,640,360],\"label\":\"Step 1\"}"
                     ]
                 ],
                 "observe_after": ["type": "boolean", "description": "Default true"],
@@ -6688,6 +6881,36 @@ struct CUAMacOSMain {
             expect(!shouldPruneCollapsedNode(parentTiny: true, isTiny: false, offWin: false), "prune_keep_visible_popover_under_zero_anchor")
             expect(shouldPruneCollapsedNode(parentTiny: true, isTiny: true, offWin: false), "prune_collapsed_drawer_descendant")
             expect(shouldPruneCollapsedNode(parentTiny: true, isTiny: false, offWin: true), "prune_offscreen_under_tiny")
+
+            // Uniform flat frame detection (catches solid gray crashed renderer tabs with scrollbar border, rejects real UI)
+            if let cs = CGColorSpace(name: CGColorSpace.sRGB),
+               let flatCtx = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 64 * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                flatCtx.setFillColor(red: 0.45, green: 0.45, blue: 0.45, alpha: 1.0)
+                flatCtx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+                flatCtx.setFillColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0)
+                flatCtx.fill(CGRect(x: 62, y: 0, width: 2, height: 64))
+                if let flatCG = flatCtx.makeImage() {
+                    expect(CaptureManager.shared.isUniformFlatFrame(flatCG), "flat_crashed_frame_detected")
+                }
+                flatCtx.setFillColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1.0)
+                flatCtx.fill(CGRect(x: 0, y: 0, width: 32, height: 64))
+                if let splitCG = flatCtx.makeImage() {
+                    expect(!CaptureManager.shared.isUniformFlatFrame(splitCG), "non_flat_ui_frame_rejected")
+                }
+            }
+
+            // Bounded stable-ID reset on SPA screen turnover (<20% non-tab overlap resets IDs back to e1..eN)
+            let dummyEl = AXUIElementCreateSystemWide()
+            func makeDummyEntry(_ title: String, _ x: CGFloat, isTab: Bool = false) -> AXElemEntry {
+                AXElemEntry(id: "", element: dummyEl, role: isTab ? "AXTab" : "AXButton", subrole: "", title: title, value: "", rect: CGRect(x: x, y: 100, width: 80, height: 30), enabled: true, selected: false, inWebArea: !isTab, isTab: isTab, actions: [])
+            }
+            let testWID = 999_991
+            _ = AXCache.shared.assignAndStore(windowID: testWID, rawEntries: [makeDummyEntry("TabA", 10, isTab: true), makeDummyEntry("Old1", 100), makeDummyEntry("Old2", 200), makeDummyEntry("Old3", 300), makeDummyEntry("Old4", 400)], allTabs: [], preserveIDs: false)
+            let afterSmall = AXCache.shared.assignAndStore(windowID: testWID, rawEntries: [makeDummyEntry("TabA", 10, isTab: true), makeDummyEntry("Old1", 100), makeDummyEntry("Old2", 200), makeDummyEntry("Old3", 300), makeDummyEntry("Added", 500)], allTabs: [], preserveIDs: true)
+            expect(afterSmall.first(where: { $0.title == "Old2" })?.id == "e3", "stable_id_preserved_on_small_diff")
+            let afterTurnover = AXCache.shared.assignAndStore(windowID: testWID, rawEntries: [makeDummyEntry("TabA", 10, isTab: true), makeDummyEntry("New1", 100), makeDummyEntry("New2", 200), makeDummyEntry("New3", 300), makeDummyEntry("New4", 400)], allTabs: [], preserveIDs: true)
+            expect(afterTurnover.first(where: { $0.title == "TabA" })?.id == "e1" && afterTurnover.last?.id == "e5", "stable_id_resets_on_spa_turnover")
+            AXCache.shared.clear(windowID: testWID)
 
             // JSON-RPC framing with leading blank lines, spaces, Content-Type header, and case-insensitive Content-Length
             let body2 = "{\"jsonrpc\":\"2.0\",\"id\":2}"

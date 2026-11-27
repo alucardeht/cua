@@ -82,7 +82,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {
                         "type": "object",
-                        "description": 'e.g. {"type":"click","id":"e4"} (optional modifiers, foreground) or {"type":"hover","id":"e4"} or {"type":"select","id":"e5","option":"Programming"} or {"type":"type","id":"e2","value":"hi","submit":true} (already focuses and replaces field — do NOT prepend click+ctrl+a+Delete) or {"type":"key","value":"ctrl+l"} or {"type":"scroll","delta":-5,"dx":0} or {"type":"drag","from_x":100,"from_y":200,"to_x":300,"to_y":200} or {"type":"wait_text","query":"Confirm","ms":2500} or {"type":"wait_gone","query":"Confirm","ms":2500} or {"type":"wait_change","ms":2500} or {"type":"wait_ms","ms":500} or {"type":"capture","crop":[100,100,640,360],"label":"Step 1"}',
+                        "description": 'e.g. {"type":"click","id":"e4"} (optional modifiers, foreground) or {"type":"hover","id":"e4"} or {"type":"select","id":"e5","option":"Programming"} or {"type":"select_file","path":"C:\\\\path\\\\file.png","id":"e6"} (optional trigger id/query/x,y; drives native file dialog) or {"type":"type","id":"e2","value":"hi","submit":true} (already focuses and replaces field — do NOT prepend click+ctrl+a+Delete) or {"type":"key","value":"ctrl+l"} or {"type":"scroll","delta":-5,"dx":0} or {"type":"drag","from_x":100,"from_y":200,"to_x":300,"to_y":200} or {"type":"wait_text","query":"Confirm","ms":2500} or {"type":"wait_gone","query":"Confirm","ms":2500} or {"type":"wait_change","ms":2500} or {"type":"wait_ms","ms":500} or {"type":"capture","crop":[100,100,640,360],"label":"Step 1"}',
                     },
                 },
                 "observe_after": {"type": "boolean", "description": "Default true"},
@@ -282,26 +282,23 @@ class CuaWindowsServer:
             entries = self._walk_and_cache(win_info) if want_ax else []
             content: list[dict[str, Any]] = []
             img_info = "image=skipped"
+            obs_flat_frame = False
             if need_capture:
                 try:
                     if cap_thread is not None:
                         cap_thread.join()
                         if cap_result[1] is not None:
                             raise cap_result[1]
-                        jpeg_bytes, iw, ih, src_kind, saved_path = cap_result[0]
+                        jpeg_bytes, iw, ih, src_kind, saved_path, visual_digest, is_flat = cap_result[0]
                     else:
-                        jpeg_bytes, iw, ih, src_kind, saved_path = capture_jpeg_and_digest(
+                        jpeg_bytes, iw, ih, src_kind, saved_path, visual_digest, is_flat = capture_jpeg_and_digest(
                             self.cua, wid, max_edge, crop=crop_rect, save_path=clean_save, target_coord_size=coord_space
                         )
                     if crop_rect is None:
                         coord_space = (iw, ih)
-                        try:
-                            from io import BytesIO
-                            from PIL import Image as _PilImg
-                            with _PilImg.open(BytesIO(jpeg_bytes)) as _obs_im:
-                                self._last_visual_digest[wid] = image_visual_digest(_obs_im)
-                        except Exception:
-                            pass
+                        self._last_visual_digest[wid] = visual_digest
+                        if want_ax and (not entries or all(e.get("is_tab") for e in entries)):
+                            obs_flat_frame = is_flat
                     img_info = f"image={iw}x{ih} jpeg_bytes={len(jpeg_bytes)} src={src_kind}" + (f" saved={saved_path}" if saved_path else "")
                     if want_img:
                         content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
@@ -312,8 +309,15 @@ class CuaWindowsServer:
             title_obs = str(win_info.get("title") or "")[:64]
             self.cache.set_last_title(wid, title_obs)
             ms = (time.perf_counter() - t0) * 1000.0
-            header = f'wid={wid} app="{str(win_info.get("app") or "")}" title="{title_obs}" size={bw}x{bh} coord_space={coord_space[0]}x{coord_space[1]} ax_count={len(entries)} {img_info} latency_ms={ms:.1f}'
-            body = (header + "\n" + format_ax_lines(entries, win_size=(bw, bh), coord_space=coord_space)) if want_ax else header
+            crash_tag = " renderer_crashed_or_blank=true" if obs_flat_frame else ""
+            header = f'wid={wid} app="{str(win_info.get("app") or "")}" title="{title_obs}" size={bw}x{bh} coord_space={coord_space[0]}x{coord_space[1]} ax_count={len(entries)} {img_info}{crash_tag} latency_ms={ms:.1f}'
+            crash_hint = (
+                "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame "
+                "(likely browser renderer crash or unloaded tab). Avoid repeating the same failing sequence more than twice; reload once or switch browsers."
+                if obs_flat_frame
+                else ""
+            )
+            body = (header + crash_hint + "\n" + format_ax_lines(entries, win_size=(bw, bh), coord_space=coord_space)) if want_ax else header
             content.insert(0, {"type": "text", "text": body})
             return {"content": content, "isError": False}
 
@@ -369,6 +373,8 @@ class CuaWindowsServer:
                 "target_not_found",
                 "missing_query",
                 "missing_option",
+                "missing_path",
+                "file_not_found",
                 "unknown_key",
                 "skipped_after_failure",
                 "user_switched_tab",
@@ -385,30 +391,32 @@ class CuaWindowsServer:
                 if ax_mode == "diff" or (ax_mode == "auto" and prev_entries and prev_title == title_after and not any_failed):
                     diff_body = format_ax_diff(prev_entries, entries, win_size=(bw, bh), coord_space=coord_space)
             ax_diff_unchanged = bool(diff_body is not None and ("(no AX changes)" in diff_body or "(no DOM changes)" in diff_body))
-            visual_mutating_kinds = {"click", "select", "key", "scroll", "drag", "ax_action", "hover"}
+            visual_mutating_kinds = {"click", "select", "key", "scroll", "drag", "ax_action", "hover", "select_file"}
             had_mutating_step = any(
                 bool(item.get("ok")) and str(item.get("type") or "") in visual_mutating_kinds
                 for item in logs
             )
+            zero_content_entries = (not entries) or (
+                all(e.get("is_tab") for e in entries) and any(not e.get("is_tab") for e in prev_entries)
+            )
 
             need_image = observe_after and not is_tab_guard and (
-                image_policy == "always" or (image_policy == "auto" and (len(entries) < 3 or has_visual_failure))
+                image_policy == "always" or (image_policy == "auto" and (len(entries) < 3 or zero_content_entries or has_visual_failure))
             )
 
             content = []
             img_info = "image=omitted"
             visual_changed_tag = ""
+            act_flat_frame = False
             if need_image:
                 try:
-                    jpeg_bytes, iw, ih, src_kind, _ = capture_jpeg_and_digest(self.cua, wid, max_edge, target_coord_size=coord_space)
+                    jpeg_bytes, iw, ih, src_kind, _, visual_digest, is_flat = capture_jpeg_and_digest(
+                        self.cua, wid, max_edge, target_coord_size=coord_space
+                    )
                     coord_space = (iw, ih)
-                    try:
-                        from io import BytesIO
-                        from PIL import Image as _PilImg
-                        with _PilImg.open(BytesIO(jpeg_bytes)) as _act_im:
-                            self._last_visual_digest[wid] = image_visual_digest(_act_im)
-                    except Exception:
-                        pass
+                    self._last_visual_digest[wid] = visual_digest
+                    if zero_content_entries:
+                        act_flat_frame = is_flat
                     img_info = f"image={iw}x{ih} src={src_kind}"
                     content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
                 except Exception as exc:
@@ -452,7 +460,13 @@ class CuaWindowsServer:
                 return f"{base} ({det})" if det else base
 
             logs_text = "\n".join(_fmt_log(item) for item in logs)
-            text_out = f'wid={wid} title="{title_after}" coord_space={coord_space[0]}x{coord_space[1]} executed={len(logs)} any_failed={any_failed} {img_info}{visual_changed_tag}{collage_info} latency_ms={ms:.1f}\n{logs_text}'
+            act_crash_tag = " renderer_crashed_or_blank=true" if act_flat_frame else ""
+            text_out = f'wid={wid} title="{title_after}" coord_space={coord_space[0]}x{coord_space[1]} executed={len(logs)} any_failed={any_failed} {img_info}{visual_changed_tag}{act_crash_tag}{collage_info} latency_ms={ms:.1f}\n{logs_text}'
+            if act_flat_frame:
+                text_out += (
+                    "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame "
+                    "(likely browser renderer crash or unloaded tab). Avoid repeating the same failing sequence more than twice; reload once or switch browsers."
+                )
             if is_tab_guard:
                 expected_tab = prev_title or ""
                 text_out += (
@@ -489,6 +503,7 @@ class CuaWindowsServer:
     def close(self) -> None:
         self.focus_guard.disarm()
         self.cache.clear(None)
+        self._last_visual_digest.clear()
         self.uia_enablement.reset(None)
         self.uia.close()
         if self.overlay is not None:

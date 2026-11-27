@@ -252,13 +252,26 @@ class LiveMacOSMcpIntegrationTests(unittest.TestCase):
             })
             self.assertIn("tier=target_not_found", bad_drag["result"]["content"][0]["text"])
 
+            # select_file with non-existent file must fail fast with file_not_found without touching UI
+            bad_sf = self._rpc(proc, 11, "tools/call", {
+                "name": "cua_act",
+                "arguments": {
+                    "window_id": wid,
+                    "actions": [{"type": "select_file", "path": "/tmp/__cua_no_such_file_99999__.png"}],
+                    "observe_after": False,
+                    "image": "never",
+                    "settle_ms": 0,
+                },
+            })
+            self.assertIn("tier=file_not_found", bad_sf["result"]["content"][0]["text"])
+
             # Leading blank lines & spaces before JSON-RPC line must never crash Data slice indexing
-            proc.stdin.write("\n  \n" + json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"}) + "\n")
+            proc.stdin.write("\n  \n" + json.dumps({"jsonrpc": "2.0", "id": 12, "method": "ping"}) + "\n")
             proc.stdin.flush()
             ping_resp = json.loads(proc.stdout.readline())
-            self.assertEqual(ping_resp["id"], 11)
+            self.assertEqual(ping_resp["id"], 12)
 
-            close = self._rpc(proc, 12, "tools/call", {
+            close = self._rpc(proc, 13, "tools/call", {
                 "name": "cua_close_stream",
                 "arguments": {"window_id": wid},
             })

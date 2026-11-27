@@ -460,11 +460,51 @@ def execute_batch(
 
         has_explicit_coords = step.get("x") is not None and step.get("y") is not None
         has_selector = (eid is not None and str(eid).strip() != "") or (query is not None and str(query).strip() != "")
-        if kind in {"click", "ax_action", "type", "set_value", "hover", "move", "select"} and (
+        if kind in {"click", "ax_action", "type", "set_value", "hover", "move", "select", "select_file"} and (
             (has_selector and matched is None and not has_explicit_coords)
             or (kind in {"click", "ax_action", "select"} and matched is None and not has_explicit_coords)
         ):
             if not _record({"type": kind, "ok": False, "tier": "target_not_found"}, step_idx):
+                break
+            continue
+
+        if kind == "select_file":
+            ax_fresh = False
+            raw_path = str(step.get("path") or step.get("value") or "").strip()
+            if not raw_path:
+                if not _record({"type": "select_file", "ok": False, "tier": "missing_path"}, step_idx):
+                    break
+                continue
+            try:
+                resolved = Path(raw_path).expanduser().resolve(strict=True)
+            except OSError:
+                resolved = None
+            if resolved is None or not resolved.is_file():
+                if not _record({"type": "select_file", "path": raw_path, "ok": False, "tier": "file_not_found"}, step_idx):
+                    break
+                continue
+            if matched is not None or (rx is not None and ry is not None):
+                trig_ok = False
+                if matched is not None:
+                    trig_ok, _ = server.uia.act(wid, eid=matched["id"], runtime_id=matched.get("runtime_id"), kind="click")
+                if not trig_ok and rx is not None and ry is not None:
+                    try:
+                        server.cua.dispatch_window_action(wid, {"type": "click", "x": int(rx), "y": int(ry), "button": "left", "double": False})
+                        trig_ok = True
+                    except Exception:
+                        trig_ok = False
+                if trig_ok:
+                    time.sleep(0.45)
+            try:
+                server.cua.select_file_in_dialog(wid, str(resolved))
+                sf_ok, sf_tier = True, "tier1_select_file"
+                cache_dirty = True
+            except Exception as exc:
+                sf_ok, sf_tier = False, "select_file_failed"
+                if not _record({"type": "select_file", "path": str(resolved), "ok": False, "tier": sf_tier, "detail": str(exc)[:120]}, step_idx):
+                    break
+                continue
+            if not _record({"type": "select_file", "path": str(resolved), "ok": sf_ok, "tier": sf_tier}, step_idx):
                 break
             continue
 

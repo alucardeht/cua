@@ -152,25 +152,58 @@ class ElementCache:
             prev = self._by_window.get(wid) if preserve_ids else None
             if preserve_ids and prev:
                 prev_buckets: dict[str, list[str]] = {}
+                prev_non_tab_counts: dict[str, int] = {}
                 for old in prev:
-                    prev_buckets.setdefault(self._stable_key(old), []).append(old["id"])
-                next_num = max(self._next_id.get(wid, len(prev) + 1), len(prev) + 1)
-                used_ids: set[str] = set()
-                for entry in normalized:
+                    ok = self._stable_key(old)
+                    prev_buckets.setdefault(ok, []).append(old["id"])
+                    if not old.get("is_tab"):
+                        prev_non_tab_counts[ok] = prev_non_tab_counts.get(ok, 0) + 1
+                non_tab_new = [e for e in normalized if not e.get("is_tab")]
+                overlap_sample = non_tab_new if non_tab_new else normalized
+                sample_counts = dict(prev_non_tab_counts) if non_tab_new else {k: len(v) for k, v in prev_buckets.items()}
+                matched_overlap = 0
+                for entry in overlap_sample:
                     k = self._stable_key(entry)
-                    bucket = prev_buckets.get(k)
-                    if bucket:
-                        cand = bucket.pop(0)
-                        if cand not in used_ids:
-                            entry["id"] = cand
+                    avail = sample_counts.get(k, 0)
+                    if avail > 0:
+                        matched_overlap += 1
+                        sample_counts[k] = avail - 1
+                prev_next_num = max(self._next_id.get(wid, len(prev) + 1), len(prev) + 1)
+                screen_turned_over = (len(overlap_sample) >= 4 and matched_overlap * 5 < len(overlap_sample)) or (
+                    prev_next_num > 999 and len(overlap_sample) >= 4 and matched_overlap * 2 < len(overlap_sample)
+                )
+                if not screen_turned_over:
+                    next_num = prev_next_num
+                    used_ids: set[str] = set()
+                    pre_assigned: list[str | None] = [None] * len(normalized)
+                    for idx, entry in enumerate(normalized):
+                        k = self._stable_key(entry)
+                        bucket = prev_buckets.get(k)
+                        if bucket:
+                            cand = bucket.pop(0)
+                            if cand not in used_ids:
+                                pre_assigned[idx] = cand
+                                used_ids.add(cand)
+                    free_cursor = 1
+                    for idx, entry in enumerate(normalized):
+                        kept = pre_assigned[idx]
+                        if kept is not None:
+                            entry["id"] = kept
+                        elif next_num > 600:
+                            while f"e{free_cursor}" in used_ids:
+                                free_cursor += 1
+                            entry["id"] = f"e{free_cursor}"
+                            used_ids.add(entry["id"])
+                            free_cursor += 1
                         else:
+                            while f"e{next_num}" in used_ids:
+                                next_num += 1
                             entry["id"] = f"e{next_num}"
+                            used_ids.add(entry["id"])
                             next_num += 1
-                    else:
-                        entry["id"] = f"e{next_num}"
-                        next_num += 1
-                    used_ids.add(entry["id"])
-                self._next_id[wid] = next_num
+                    self._next_id[wid] = next_num
+                else:
+                    self._next_id[wid] = len(normalized) + 1
             else:
                 self._next_id[wid] = len(normalized) + 1
 
