@@ -12,10 +12,13 @@ from PIL import Image
 from win_capture import capture_prepared_pil, mean_image_luma, quick_visual_digest
 from win_input import (
     FocusStealPreventer,
+    _split_ellipsis_title,
     lines_to_wheel_delta,
     normalize_window_title_for_tab_match,
+    normalize_window_title_full,
     parse_modifiers,
     text_value_matches,
+    titles_match_for_tab_guard,
     win32_background_click,
     win32_background_drag,
     win32_background_hover,
@@ -82,15 +85,23 @@ def _detect_user_switched_tab(
     if first_step is None:
         return None
 
-    # Allow explicit tab clicks or browser tab-bar shortcuts
+    tabs_pool = all_tabs if all_tabs else [e for e in prev_entries if e.get("is_tab")]
+    browser_strip_tabs = [t for t in tabs_pool if not t.get("in_web_content")] or tabs_pool
+
+    # Allow explicit browser tab-strip clicks or browser tab-bar shortcuts (never bypass for in-page ARIA role="tab")
     if first_kind in {"click", "ax_action"}:
-        if str(first_step.get("role") or "").strip().lower() == "tab":
-            return None
         cid = first_step.get("id") or first_step.get("element")
         if cid:
             for item in prev_entries:
-                if item.get("id") == str(cid) and item.get("is_tab"):
+                if item.get("id") == str(cid) and item.get("is_tab") and not item.get("in_web_content"):
                     return None
+        if str(first_step.get("role") or "").strip().lower() == "tab":
+            q = str(first_step.get("query") or "").strip().lower()
+            if q:
+                for bt in browser_strip_tabs:
+                    bt_lbl = str(bt.get("label") or "").strip().lower()
+                    if bt_lbl and (bt_lbl == q or q in bt_lbl or bt_lbl in q):
+                        return None
     if first_kind == "key":
         lk = str(first_step.get("value") or first_step.get("key") or "").lower()
         if any(s in lk for s in ("ctrl+t", "ctrl+w", "ctrl+l", "ctrl+n", "ctrl+tab")):
@@ -99,17 +110,33 @@ def _detect_user_switched_tab(
     live_title = str(win_info.get("title") or "").strip()
     if not live_title:
         return None
-    prev_norm = normalize_window_title_for_tab_match(prev_title)
-    live_norm = normalize_window_title_for_tab_match(live_title)
-    if not prev_norm or not live_norm or prev_norm == live_norm:
+    if titles_match_for_tab_guard(prev_title, live_title):
         return None
 
-    tabs_pool = all_tabs if all_tabs else [e for e in prev_entries if e.get("is_tab")]
-    for tab in tabs_pool:
+    prev_full = normalize_window_title_full(prev_title)
+    live_full = normalize_window_title_full(live_title)
+    sp = _split_ellipsis_title(live_full)
+    live_lead = sp[0] if sp is not None else live_full
+
+    for tab in browser_strip_tabs:
         if tab.get("selected"):
             continue
-        tn = normalize_window_title_for_tab_match(str(tab.get("label") or ""))
-        if len(tn) >= 3 and (tn in live_norm or live_norm in tn):
+        tab_raw = str(tab.get("label") or "")
+        tn = normalize_window_title_full(tab_raw)
+        if len(tn) < 3:
+            continue
+        # Skip generic/shared substrings that were already part of the previous tab title
+        if tn in prev_full and not titles_match_for_tab_guard(live_title, tab_raw):
+            continue
+        if (
+            titles_match_for_tab_guard(live_title, tab_raw)
+            or live_full.startswith(tn)
+            or live_full.endswith(f" - {tn}")
+            or live_full.endswith(f" | {tn}")
+            or live_full.endswith(f" — {tn}")
+            or (len(tn) >= 6 and tn in live_full)
+            or (len(live_lead) >= 6 and tn.startswith(live_lead))
+        ):
             return first_kind
     return None
 
@@ -153,6 +180,20 @@ def _same_pid_other_window_yield(cua_mod: Any, wid: int, pid: int, focus_guard: 
 
 
 def _fresh_title(server: Any, wid: int, fallback: str) -> str:
+    if is_live_win32():
+        try:
+            import ctypes
+            import ctypes.wintypes
+
+            user32 = ctypes.windll.user32
+            hwnd = ctypes.wintypes.HWND(int(wid))
+            n = int(user32.GetWindowTextLengthW(hwnd))
+            if n > 0:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                if user32.GetWindowTextW(hwnd, buf, n + 1) > 0 and buf.value:
+                    return str(buf.value)
+        except Exception:
+            pass
     try:
         win = server._find_window(server.cua.list_windows(), wid)
         if win and win.get("title"):
@@ -216,8 +257,11 @@ def _verify_toggle_or_tab(
             )
             if st.get("ok") and bool(st.get("selected")) != before_sel:
                 return True
+            if not st.get("ok") and str(st.get("tier") or "") in {"uia_not_found", "uia_stale"}:
+                # SPA DOM element detached/re-rendered in response to the click
+                return True
         now_title = _fresh_title(server, wid, before_title)
-        if before_title and now_title and now_title != before_title:
+        if before_title and now_title and not titles_match_for_tab_guard(before_title, now_title):
             return True
         if time.monotonic() >= deadline:
             return False
@@ -445,6 +489,7 @@ def _execute_batch_impl(
             timeout_ms = max(100, min(8000, int(raw_t if raw_t is not None else 2500)))
             deadline = time.monotonic() + (timeout_ms / 1000.0)
             satisfied = False
+            poll_iter = 0
             while True:
                 server._walk_and_cache(win_info, preserve_ids=True)
                 exists = server.cache.lookup(wid, query=target_q, role=role) is not None
@@ -453,7 +498,8 @@ def _execute_batch_impl(
                     break
                 if time.monotonic() >= deadline:
                     break
-                time.sleep(0.08)
+                poll_iter += 1
+                time.sleep(0.08 if poll_iter <= 3 else (0.14 if poll_iter <= 8 else 0.22))
             cache_dirty = False
             ax_fresh = True
             if not _record({"type": kind, "query": target_q, "ok": satisfied, "tier": "uia_poll"}, step_idx):
@@ -467,6 +513,7 @@ def _execute_batch_impl(
             base_sig = [(e.get("id"), e.get("role"), e.get("label"), e.get("value"), e.get("selected")) for e in server.cache.get_entries(wid)]
             deadline = time.monotonic() + (timeout_ms / 1000.0)
             changed = False
+            poll_iter = 0
             while True:
                 cur_entries = server._walk_and_cache(win_info, preserve_ids=True)
                 cur_sig = [(e.get("id"), e.get("role"), e.get("label"), e.get("value"), e.get("selected")) for e in cur_entries]
@@ -475,7 +522,8 @@ def _execute_batch_impl(
                     break
                 if time.monotonic() >= deadline:
                     break
-                time.sleep(0.08)
+                poll_iter += 1
+                time.sleep(0.08 if poll_iter <= 3 else (0.14 if poll_iter <= 8 else 0.22))
             cache_dirty = False
             ax_fresh = True
             if not _record({"type": "wait_change", "ok": changed, "tier": "uia_poll"}, step_idx):
@@ -997,7 +1045,17 @@ def _execute_batch_impl(
                 )
                 tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground_type")
 
-            if not ok and not explicit_fg and not should_append and not (shift_enter_newlines and "\n" in text_val) and matched is not None and server.uia.is_supported():
+            allow_direct_uia_set = (
+                not ok
+                and not explicit_fg
+                and should_clear
+                and not should_append
+                and not (shift_enter_newlines and "\n" in text_val)
+                and matched is not None
+                and ((kind == "set_value") or not bool(matched.get("in_web_content", False)))
+                and server.uia.is_supported()
+            )
+            if allow_direct_uia_set:
                 u_res = _uia_act_compat(
                     server.uia, wid, matched, kind="set_value", value=text_val, root_origin=root_origin
                 )
@@ -1033,10 +1091,12 @@ def _execute_batch_impl(
                     )
                     before_val = str(matched.get("value") or "") if matched is not None else ""
                     focus_blocked_clear = False
+                    already_clicked_focus = False
                     if can_verify_uia and should_clear and rx is not None and ry is not None:
                         # Click to focus field and verify focus before posting Ctrl+A (prevents whole-page selection)
                         try:
                             win32_background_click(server.cua, wid, int(rx), int(ry), "left", False, [])
+                            already_clicked_focus = True
                         except Exception:
                             pass
                         time.sleep(0.035)
@@ -1052,6 +1112,27 @@ def _execute_batch_impl(
                                 step_detail = "field_not_focused"
 
                     if not focus_blocked_clear:
+                        def _poll_readback(max_polls: int) -> tuple[bool, str]:
+                            last_rb = ""
+                            for _ in range(max_polls):
+                                st = server.uia.act_detailed(
+                                    wid,
+                                    eid=matched["id"],
+                                    runtime_id=matched.get("runtime_id"),
+                                    kind="read_state",
+                                    root_origin=root_origin,
+                                )
+                                if st.get("ok"):
+                                    last_rb = str(st.get("value") or "")
+                                    if (
+                                        text_value_matches(last_rb, text_val, appended=should_append)
+                                        or (st.get("is_password") and st.get("focused"))
+                                    ):
+                                        return (True, last_rb)
+                                time.sleep(0.025)
+                            return (False, last_rb)
+
+                        defer_submit = bool(submit and can_verify_uia)
                         try:
                             win32_background_type(
                                 server.cua,
@@ -1060,8 +1141,9 @@ def _execute_batch_impl(
                                 ry,
                                 text_val,
                                 clear=should_clear,
-                                submit=submit,
+                                submit=(submit and not defer_submit),
                                 shift_enter_newlines=shift_enter_newlines,
+                                click_focus=(not already_clicked_focus),
                             )
                             ok = True
                             tier = "tier3_win32_text"
@@ -1069,29 +1151,24 @@ def _execute_batch_impl(
                             ok = False
 
                         if ok and can_verify_uia:
-                            def _poll_readback(max_polls: int) -> tuple[bool, str]:
-                                last_rb = ""
-                                for _ in range(max_polls):
-                                    st = server.uia.act_detailed(
-                                        wid,
-                                        eid=matched["id"],
-                                        runtime_id=matched.get("runtime_id"),
-                                        kind="read_state",
-                                        root_origin=root_origin,
-                                    )
-                                    if st.get("ok"):
-                                        last_rb = str(st.get("value") or "")
-                                        if (
-                                            text_value_matches(last_rb, text_val, appended=should_append)
-                                            or (st.get("is_password") and st.get("focused"))
-                                        ):
-                                            return (True, last_rb)
-                                    time.sleep(0.025)
-                                return (False, last_rb)
-
                             verified, last_val = _poll_readback(8 if len(text_val) > 200 else 5)
+                            is_likely_omnibox = (
+                                (not bool(matched.get("in_web_content", False)))
+                                or text_val.strip().lower().startswith(("http://", "https://"))
+                            )
+                            if defer_submit and not verified and is_likely_omnibox and not should_append and text_val.strip():
+                                exp_low = text_val.strip().lower()
+                                act_low = last_val.strip().lower()
+                                if len(act_low) > len(exp_low) and act_low.startswith(exp_low):
+                                    # Strip browser highlighted inline-autocomplete suffix before hitting Return
+                                    try:
+                                        server.cua.dispatch_window_action(wid, {"type": "key", "key": "backspace"})
+                                        time.sleep(0.028)
+                                        verified, last_val = _poll_readback(4)
+                                    except Exception:
+                                        pass
                             # One automatic gentler-chunk retry if truncated or missed
-                            if not verified and not submit and not should_append:
+                            if not verified and not should_append:
                                 rx, ry = _refresh_live_bounds(matched, rx, ry)
                                 try:
                                     win32_background_type(
@@ -1105,8 +1182,26 @@ def _execute_batch_impl(
                                         chunk_size=8,
                                         inter_chunk_s=0.010,
                                         shift_enter_newlines=shift_enter_newlines,
+                                        click_focus=True,
                                     )
                                     verified, last_val = _poll_readback(8 if len(text_val) > 200 else 6)
+                                    if defer_submit and not verified and is_likely_omnibox and text_val.strip():
+                                        exp_low = text_val.strip().lower()
+                                        act_low = last_val.strip().lower()
+                                        if len(act_low) > len(exp_low) and act_low.startswith(exp_low):
+                                            server.cua.dispatch_window_action(wid, {"type": "key", "key": "backspace"})
+                                            time.sleep(0.028)
+                                            verified, last_val = _poll_readback(4)
+                                except Exception:
+                                    pass
+                            if defer_submit:
+                                time.sleep(0.035)
+                                try:
+                                    key_payload = {"type": "key", "key": "return"}
+                                    if rx is not None and ry is not None:
+                                        key_payload["x"] = int(rx)
+                                        key_payload["y"] = int(ry)
+                                    server.cua.dispatch_window_action(wid, key_payload)
                                 except Exception:
                                     pass
                             if verified:

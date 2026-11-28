@@ -108,17 +108,52 @@ def text_value_matches(readback: str, expected: str, appended: bool = False) -> 
     return False
 
 
-def normalize_window_title_for_tab_match(raw: str) -> str:
+def normalize_window_title_full(raw: str) -> str:
     s = (raw or "").strip()
     if s.startswith(")"):
-        return s.lower()[:64]
+        return s.lower()
     if s.startswith("("):
         close_idx = s.find(")")
         if close_idx > 1:
             inside = s[1:close_idx]
             if all(ch.isdigit() or ch in ".,+" for ch in inside):
                 s = s[close_idx + 1 :].strip()
-    return s.lower()[:64]
+    return s.lower()
+
+
+def normalize_window_title_for_tab_match(raw: str) -> str:
+    return normalize_window_title_full(raw)[:64]
+
+
+def _split_ellipsis_title(normalized: str) -> tuple[str, str] | None:
+    for sep in ("…", "..."):
+        idx = normalized.find(sep)
+        if idx >= 0:
+            return (normalized[:idx].strip(), normalized[idx + len(sep) :].strip())
+    return None
+
+
+def titles_match_for_tab_guard(a_raw: str, b_raw: str) -> bool:
+    """Ellipsis-aware title equivalence (handles Vivaldi/Chromium middle-ellipsized titles and 64-char prefixes)."""
+    a = normalize_window_title_full(a_raw)
+    b = normalize_window_title_full(b_raw)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    sp_a = _split_ellipsis_title(a)
+    if sp_a is not None and sp_a[0]:
+        pre, suf = sp_a
+        if b.startswith(pre) and (not suf or b.endswith(suf) or suf in b):
+            return True
+    sp_b = _split_ellipsis_title(b)
+    if sp_b is not None and sp_b[0]:
+        pre, suf = sp_b
+        if a.startswith(pre) and (not suf or a.endswith(suf) or suf in a):
+            return True
+    if min(len(a), len(b)) >= 48 and (a.startswith(b) or b.startswith(a)):
+        return True
+    return False
 
 
 def lines_to_wheel_delta(raw_lines: int) -> int:
@@ -139,7 +174,8 @@ class FocusStealPreventer:
         self._coord = coordinator
         self._thread_epochs = threading.local()
         self._token = 0
-        self._timers: list[threading.Timer] = []
+        self._tokens_by_pid: dict[int, int] = {}
+        self._timers_by_pid: dict[int, list[threading.Timer]] = {}
 
     @staticmethod
     def _cursor_moved(cua_mod: Any, start_pos: tuple[int, int] | None) -> bool:
@@ -241,19 +277,25 @@ class FocusStealPreventer:
                 except Exception:
                     expected_epochs = None
 
+        pid_key = int(target_pid or 0)
+
         def _check(expected_token: int | None = None, exp_ep: tuple[int, int] | None = expected_epochs) -> None:
             if expected_token is not None:
                 with self._lock:
-                    if self._token != expected_token:
+                    if self._tokens_by_pid.get(pid_key) != expected_token:
                         return
+            try:
+                cur_fg = int(get_fg() or 0)
+            except Exception:
+                return
+            if cur_fg == prev_fg or not self._hwnd_matches_target(cur_fg, int(target_hwnd), int(target_pid)):
+                return
             if not self._epochs_still_current(target_pid, exp_ep):
                 return
             if self._user_intervened(cua_mod, start_pos):
                 return
             try:
-                cur_fg = int(get_fg() or 0)
-                if cur_fg != prev_fg and self._hwnd_matches_target(cur_fg, int(target_hwnd), int(target_pid)):
-                    restore_fg(prev_fg)
+                restore_fg(prev_fg)
             except Exception:
                 pass
 
@@ -262,19 +304,29 @@ class FocusStealPreventer:
             with self._lock:
                 self._token += 1
                 tok = self._token
-                self._timers = [t for t in self._timers if t.is_alive()]
+                self._tokens_by_pid[pid_key] = tok
+                alive = [t for t in self._timers_by_pid.get(pid_key, []) if t.is_alive()]
                 for delay_s in (0.045, 0.14):
                     timer = threading.Timer(delay_s, _check, args=(tok, expected_epochs))
                     timer.daemon = True
                     timer.start()
-                    self._timers.append(timer)
+                    alive.append(timer)
+                self._timers_by_pid[pid_key] = alive
 
-    def disarm(self) -> None:
+    def disarm(self, pid: int | None = None) -> None:
         with self._lock:
             self._token += 1
-            for timer in self._timers:
-                timer.cancel()
-            self._timers.clear()
+            if pid is not None:
+                pid_key = int(pid or 0)
+                self._tokens_by_pid.pop(pid_key, None)
+                for timer in self._timers_by_pid.pop(pid_key, []):
+                    timer.cancel()
+            else:
+                self._tokens_by_pid.clear()
+                for timers in self._timers_by_pid.values():
+                    for timer in timers:
+                        timer.cancel()
+                self._timers_by_pid.clear()
 
 
 def cascade_window_if_overlapping(wid: int, sibling_count: int) -> bool:
@@ -414,6 +466,7 @@ def win32_background_type(
     chunk_size: int = 16,
     inter_chunk_s: float = 0.004,
     shift_enter_newlines: bool = False,
+    click_focus: bool = True,
 ) -> bool:
     if not is_live_win32() or not hasattr(cua_mod, "_resolve_windows_target_point_full"):
         payload: dict[str, Any] = {"type": "set_value", "value": text, "clear": clear, "submit": submit}
@@ -428,11 +481,12 @@ def win32_background_type(
     hwnd = ctypes.wintypes.HWND(int(wid))
     if rx is not None and ry is not None:
         msg_hwnd, cx, cy, _, _, cls_name = cua_mod._resolve_windows_target_point_full(user32, hwnd, int(rx), int(ry))
-        lp = cua_mod.pack_lparam(cx, cy)
-        user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, lp)
-        user32.PostMessageW(msg_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp)
-        user32.PostMessageW(msg_hwnd, WM_LBUTTONUP, 0, lp)
-        time.sleep(0.04)
+        if click_focus:
+            lp = cua_mod.pack_lparam(cx, cy)
+            user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, lp)
+            user32.PostMessageW(msg_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp)
+            user32.PostMessageW(msg_hwnd, WM_LBUTTONUP, 0, lp)
+            time.sleep(0.04)
     else:
         msg_hwnd = hwnd
         cls_name = ""

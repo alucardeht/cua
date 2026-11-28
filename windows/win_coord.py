@@ -40,8 +40,36 @@ def _get_inproc_lock(base_dir: str, name: str) -> threading.Lock:
         return lk
 
 
+_KERNEL32_LOCK = threading.Lock()
+_CACHED_KERNEL32: Any = None
+
+
 def _is_win32_kernel() -> bool:
     return sys.platform == "win32" and hasattr(ctypes, "windll") and hasattr(ctypes.windll, "kernel32")
+
+
+def _get_kernel32() -> Any:
+    global _CACHED_KERNEL32
+    if _CACHED_KERNEL32 is not None:
+        return _CACHED_KERNEL32
+    with _KERNEL32_LOCK:
+        if _CACHED_KERNEL32 is not None:
+            return _CACHED_KERNEL32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+        k32.OpenProcess.restype = ctypes.wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(ctypes.wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = ctypes.wintypes.BOOL
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+        k32.WaitForSingleObject.restype = ctypes.wintypes.DWORD
+        k32.ReleaseMutex.argtypes = [ctypes.wintypes.HANDLE]
+        k32.ReleaseMutex.restype = ctypes.wintypes.BOOL
+        k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        k32.CloseHandle.restype = ctypes.wintypes.BOOL
+        _CACHED_KERNEL32 = k32
+        return k32
 
 
 def _is_process_alive(pid: int) -> bool:
@@ -51,13 +79,7 @@ def _is_process_alive(pid: int) -> bool:
         return True
     if _is_win32_kernel():
         try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
-            kernel32.OpenProcess.restype = ctypes.wintypes.HANDLE
-            kernel32.GetExitCodeProcess.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(ctypes.wintypes.DWORD)]
-            kernel32.GetExitCodeProcess.restype = ctypes.wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
-            kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+            kernel32 = _get_kernel32()
             h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not h:
                 return ctypes.get_last_error() == ERROR_ACCESS_DENIED
@@ -192,7 +214,6 @@ class ConcurrencyCoordinator:
                 pass
 
     def _acquire_named_lock(self, name: str, timeout_s: float) -> LockHandle | None:
-        self._ensure_dir()
         deadline = time.monotonic() + max(0.05, float(timeout_s))
         inproc = _get_inproc_lock(self._dir_key, name)
         rem = max(0.001, deadline - time.monotonic())
@@ -201,15 +222,7 @@ class ConcurrencyCoordinator:
 
         if _is_win32_kernel():
             try:
-                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
-                k32.CreateMutexW.restype = ctypes.wintypes.HANDLE
-                k32.WaitForSingleObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
-                k32.WaitForSingleObject.restype = ctypes.wintypes.DWORD
-                k32.ReleaseMutex.argtypes = [ctypes.wintypes.HANDLE]
-                k32.ReleaseMutex.restype = ctypes.wintypes.BOOL
-                k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
-                k32.CloseHandle.restype = ctypes.wintypes.BOOL
+                k32 = _get_kernel32()
                 safe_name = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
                 mutex_name = f"Local\\Cua_{self._dir_hash}_{safe_name}"
                 handle = k32.CreateMutexW(None, False, mutex_name)
@@ -230,7 +243,12 @@ class ConcurrencyCoordinator:
         lock_path = self.base_dir / f"{name}.lock"
         fd = -1
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            except FileNotFoundError:
+                self._ensure_dir()
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            backoff_s = 0.002
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -240,7 +258,8 @@ class ConcurrencyCoordinator:
                         os.close(fd)
                         inproc.release()
                         return None
-                    time.sleep(0.015)
+                    time.sleep(backoff_s)
+                    backoff_s = 0.005 if backoff_s < 0.005 else 0.015
         except Exception:
             if fd >= 0:
                 try:
@@ -276,12 +295,20 @@ class ConcurrencyCoordinator:
         raw = json.dumps(st, separators=(",", ":"), ensure_ascii=False)
         tmp = self.base_dir / f"state.json.tmp.{os.getpid()}.{threading.get_ident()}"
         try:
-            tmp.write_text(raw, encoding="utf-8")
             if sys.platform != "win32":
                 try:
-                    os.chmod(tmp, 0o600)
-                except OSError:
-                    pass
+                    wfd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                except FileNotFoundError:
+                    self._ensure_dir()
+                    wfd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(wfd, "w", encoding="utf-8") as handle:
+                    handle.write(raw)
+            else:
+                try:
+                    tmp.write_text(raw, encoding="utf-8")
+                except FileNotFoundError:
+                    self._ensure_dir()
+                    tmp.write_text(raw, encoding="utf-8")
             for _ in range(5):
                 try:
                     os.replace(tmp, self.state_path)

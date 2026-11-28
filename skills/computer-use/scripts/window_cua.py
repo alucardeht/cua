@@ -613,7 +613,7 @@ def _is_ignored_window_owner(owner_or_title: str) -> bool:
     cleaned = str(owner_or_title or "").strip().lower()
     if not cleaned:
         return False
-    if cleaned in IGNORED_WINDOW_OWNERS:
+    if cleaned in IGNORED_WINDOW_OWNERS or cleaned in {"cua", "__cua_overlay__"}:
         return True
     for prefix in IGNORED_WINDOW_OWNERS:
         if cleaned.startswith(f"{prefix} - "):

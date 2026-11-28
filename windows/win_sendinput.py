@@ -164,14 +164,21 @@ def build_stroke_samples(
     return out
 
 
-def _sendinput_move_abs(abs_x: int, abs_y: int) -> bool:
+def _get_virtual_screen_metrics() -> tuple[int, int, int, int]:
+    user32 = ctypes.windll.user32
+    return (
+        int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN)),
+        int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN)),
+        int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)),
+        int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)),
+    )
+
+
+def _sendinput_move_abs(abs_x: int, abs_y: int, metrics: tuple[int, int, int, int] | None = None) -> bool:
     if not is_live_win32():
         return False
     user32 = ctypes.windll.user32
-    vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
-    vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
-    vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
-    vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    vx, vy, vw, vh = metrics if metrics is not None else _get_virtual_screen_metrics()
     if vw > 1 and vh > 1:
         nx = max(0, min(65535, int(round(((int(abs_x) - vx) * 65535.0) / float(vw - 1)))))
         ny = max(0, min(65535, int(round(((int(abs_y) - vy) * 65535.0) / float(vh - 1)))))
@@ -195,8 +202,9 @@ def sendinput_path(
         return False
     mod_vks = [MOD_VK[m] for m in (modifiers or []) if m in MOD_VK]
     down_f, up_f = _mouse_flags(button)
+    metrics = _get_virtual_screen_metrics()
     start_pt = (int(points_abs[0][0]), int(points_abs[0][1]))
-    _sendinput_move_abs(start_pt[0], start_pt[1])
+    _sendinput_move_abs(start_pt[0], start_pt[1], metrics=metrics)
     last_inj = start_pt
     is_multi = len(points_abs) > 2 or len(samples) > 20
     step_sleep = 0.008 if is_multi else 0.015
@@ -212,7 +220,7 @@ def sendinput_path(
             if cur is not None and (abs(cur[0] - last_inj[0]) > 14 or abs(cur[1] - last_inj[1]) > 14):
                 _send_inputs([_INPUT(INPUT_MOUSE, _INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, up_f, 0, 0)))])
                 return False
-            _sendinput_move_abs(ix, iy)
+            _sendinput_move_abs(ix, iy, metrics=metrics)
             last_inj = (ix, iy)
             time.sleep(step_sleep)
         time.sleep(0.022 if is_multi else 0.035)
@@ -359,7 +367,10 @@ def run_tier4_foreground_assist(
         prev_fg = int(get_fg() or 0) if callable(get_fg) else 0
         orig_cursor = get_pos() if callable(get_pos) else None
         post_body_cursor: tuple[int, int] | None = None
-        focus_guard.disarm()
+        try:
+            focus_guard.disarm(pid=int(target_pid or 0))
+        except TypeError:
+            focus_guard.disarm()
         try:
             if callable(restore_fg) and prev_fg != int(wid):
                 restore_fg(int(wid))

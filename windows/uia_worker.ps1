@@ -11,7 +11,8 @@ try {
 } catch {}
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $script:Walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-$script:Interactive = @('Button','Hyperlink','Edit','ComboBox','CheckBox','RadioButton','MenuItem','TabItem','Slider','ListItem','TreeItem','DataItem','SplitButton')
+$script:Interactive = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+foreach ($r in @('Button','Hyperlink','Edit','ComboBox','CheckBox','RadioButton','MenuItem','TabItem','Slider','ListItem','TreeItem','DataItem','SplitButton')) { [void]$script:Interactive.Add($r) }
 $script:Cache = @{}
 $script:WalkCacheReq = New-Object System.Windows.Automation.CacheRequest
 $script:WalkCacheReq.TreeScope = [System.Windows.Automation.TreeScope]::Element
@@ -185,7 +186,7 @@ function Invoke-Extract($req) {
                 $inMenu = [bool]$cur.menu -or ($ct -eq 'Menu')
                 $inTab = [bool]$cur.tab -or ($ct -eq 'Tab')
                 $inTabItem = [bool]$cur.tabItem -or ($ct -eq 'TabItem')
-                if ($script:Interactive -contains $ct) {
+                if ($script:Interactive.Contains($ct)) {
                     $entry = Build-Entry $el $ct $sn.rect $sn.name $sn.enabled $sn.hwnd $sn.rid $rx0 $ry0 $rw0 $rh0 $false $inTab ([bool]$cur.tabItem) ([bool]$cur.cached) $seen
                     if ($null -ne $entry) {
                         if ($entry.is_tab) { if ($tabList.Count -lt 80) { [void]$tabList.Add($entry) } }
@@ -255,7 +256,7 @@ function Invoke-Extract($req) {
                         } catch {}
                     }
                 }
-                if (($script:Interactive -contains $ct) -or ($ct -eq 'Text')) {
+                if ($script:Interactive.Contains($ct) -or ($ct -eq 'Text')) {
                     $entry = Build-Entry $el $ct $sn.rect $sn.name $sn.enabled $sn.hwnd $sn.rid $rx0 $ry0 $rw0 $rh0 $true $inTab ([bool]$cur.tabItem) ([bool]$cur.cached) $seen
                     if ($null -ne $entry) {
                         $promoted = $false
@@ -500,7 +501,8 @@ function Invoke-ActOp($req) {
         return @{ ok = $false; tier = 'uia_no_pattern'; bounds = (Get-RelBounds $target $rx0 $ry0) }
     }
     $ct = ''; try { $ct = $target.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '' } catch {}
-    $beforeSt = Read-ElemState $target $ct $isTab $rx0 $ry0 $true $false
+    $isToggleOrTab = $isTab -or ($ct -eq 'TabItem') -or ($ct -eq 'CheckBox') -or ($ct -eq 'RadioButton')
+    $beforeSt = if ($isToggleOrTab) { Read-ElemState $target $ct $isTab $rx0 $ry0 $true $false } else { @{ has_selection = $false; selected = $false; toggle_state = ''; value = ''; bounds = (Get-RelBounds $target $rx0 $ry0) } }
     if ($kind -eq 'click' -and ($isTab -or $ct -eq 'TabItem' -or $ct -eq 'RadioButton') -and $beforeSt.has_selection -and $beforeSt.selected) {
         return @{ ok = $true; tier = 'already_selected'; selected = $true; changed = $false; bounds = $beforeSt.bounds }
     }
@@ -513,7 +515,6 @@ function Invoke-ActOp($req) {
     if (-not $acted) { try { $sp = $null; if ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) { $sp.Select(); $acted = $true; $tier = 'tier1_uia_select' } } catch {} }
     if (-not $acted) { try { $ep = $null; if ($target.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$ep)) { $ep.Expand(); $acted = $true; $tier = 'tier1_uia_expand' } } catch {} }
     if (-not $acted) { return @{ ok = $false; tier = 'uia_no_pattern'; bounds = $beforeSt.bounds } }
-    $isToggleOrTab = $isTab -or ($ct -eq 'TabItem') -or ($ct -eq 'CheckBox') -or ($ct -eq 'RadioButton')
     $changed = $false; $afterSt = $beforeSt
     if ($isToggleOrTab -and $kind -eq 'click') {
         for ($k = 0; $k -lt 4; $k++) {

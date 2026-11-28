@@ -74,40 +74,77 @@ def capture_prepared_pil(
             new_h = max(2, (int(round(h * scale)) // 2) * 2)
         else:
             new_w, new_h = w, h
-    if new_w != w or new_h != h:
-        resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
-        img = img.resize((new_w, new_h), resampling)
-    if crop and len(crop) == 4:
+
+    resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+    # Crop in source pixel space before resizing so zoomed crops avoid resampling the full frame
+    if crop and len(crop) == 4 and new_w > 0 and new_h > 0:
         cx, cy, cw, ch = [int(v) for v in crop]
-        left = max(0, min(img.width - 1, cx))
-        top = max(0, min(img.height - 1, cy))
-        right = max(left + 1, min(img.width, cx + cw))
-        bottom = max(top + 1, min(img.height, cy + ch))
-        if cw >= 2 and ch >= 2:
-            img = img.crop((left, top, right, bottom))
+        left = max(0, min(new_w - 1, cx))
+        top = max(0, min(new_h - 1, cy))
+        right = max(left + 1, min(new_w, cx + cw))
+        bottom = max(top + 1, min(new_h, cy + ch))
+        out_w, out_h = right - left, bottom - top
+        if cw >= 2 and ch >= 2 and out_w >= 1 and out_h >= 1:
+            sx = float(w) / float(new_w)
+            sy = float(h) / float(new_h)
+            s_left = max(0, min(w - 1, int(left * sx)))
+            s_top = max(0, min(h - 1, int(top * sy)))
+            s_right = max(s_left + 1, min(w, int(round(right * sx))))
+            s_bottom = max(s_top + 1, min(h, int(round(bottom * sy))))
+            sub = img.crop((s_left, s_top, s_right, s_bottom))
+            if sub.size != (out_w, out_h):
+                sub = sub.resize((out_w, out_h), resampling)
+            return sub
+
+    if new_w != w or new_h != h:
+        img = img.resize((new_w, new_h), resampling)
     return img
 
 
+def _gray64_bytes(img: Image.Image) -> bytes:
+    return img.convert("L").resize((64, 64)).tobytes()
+
+
+def _is_uniform_flat_gray64(raw: bytes) -> bool:
+    side = 64
+    if len(raw) != side * side:
+        return False
+    hist = [0] * 256
+    total = 0
+    for y in range(6, side - 6, 2):
+        row_off = y * side
+        for x in range(6, side - 6, 2):
+            hist[raw[row_off + x]] += 1
+            total += 1
+    if total <= 0:
+        return False
+    acc = 0
+    half = total // 2
+    med = 0
+    for v, cnt in enumerate(hist):
+        acc += cnt
+        if acc > half:
+            med = v
+            break
+    lo = max(0, med - 6)
+    hi = min(255, med + 6)
+    near = sum(hist[lo : hi + 1])
+    return (near * 100) >= (total * 92)
+
+
 def image_visual_digest(img: Image.Image) -> bytes:
-    thumb = img.convert("L").resize((64, 64))
-    return hashlib.sha256(thumb.tobytes()).digest()
+    return hashlib.sha256(_gray64_bytes(img)).digest()
 
 
 def is_uniform_flat_image(img: Image.Image) -> bool:
     """Detect nearly solid/blank or crashed renderer frames, ignoring thin outer borders."""
-    side = 32
-    raw = img.convert("L").resize((side, side)).tobytes()
-    inner = [raw[y * side + x] for y in range(3, side - 3) for x in range(3, side - 3)]
-    if not inner:
-        return False
-    med = sorted(inner)[len(inner) // 2]
-    near = sum(1 for px in inner if abs(px - med) <= 6)
-    return (near * 100) >= (len(inner) * 92)
+    return _is_uniform_flat_gray64(_gray64_bytes(img))
 
 
 def encode_pil_to_jpeg(img: Image.Image, quality: int = 72) -> bytes:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    rgb.save(buf, format="JPEG", quality=quality, optimize=True)
     return buf.getvalue()
 
 
@@ -127,9 +164,10 @@ def capture_jpeg_and_digest(
         target_coord_size=target_coord_size,
     )
     out_w, out_h = img.size
-    rgb = img.convert("RGB")
-    visual_digest = image_visual_digest(rgb)
-    is_flat = is_uniform_flat_image(rgb)
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    gray64 = _gray64_bytes(rgb)
+    visual_digest = hashlib.sha256(gray64).digest()
+    is_flat = _is_uniform_flat_gray64(gray64)
     saved_resolved: str | None = None
     if save_path:
         dest = Path(save_path).expanduser().resolve()

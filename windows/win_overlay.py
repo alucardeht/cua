@@ -364,17 +364,20 @@ class WinVirtualCursorOverlay:
         norm_bounds = tuple(int(v) for v in bounds[:4]) if bounds and len(bounds) >= 4 else None
         self._cmd_q.put(("move", int(abs_x), int(abs_y), bool(click), int(window_id) if window_id else None, norm_bounds))
 
-    def hide_now(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            self._cmd_q.put(("hide",))
+    def hide_now(self, window_id: int | None = None) -> None:
+        with self._lock:
+            th = self._thread
+        if th is not None and th.is_alive():
+            self._cmd_q.put(("hide", int(window_id) if window_id is not None else None))
 
     def close(self) -> None:
-        self._closed = True
-        th = self._thread
+        with self._lock:
+            self._closed = True
+            th = self._thread
+            self._thread = None
         if th is not None and th.is_alive():
             self._cmd_q.put(("quit",))
             th.join(timeout=1.5)
-        self._thread = None
 
     def _ui_loop(self) -> None:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -481,6 +484,8 @@ class WinVirtualCursorOverlay:
         bound_bounds: tuple[int, int, int, int] | None = None
         visible = False
         hide_at = 0.0
+        last_occ_check = 0.0
+        last_occ_visible = True
         anim_steps: list[tuple[float, int, int, int]] = []
         msg = ctypes.wintypes.MSG()
 
@@ -512,12 +517,16 @@ class WinVirtualCursorOverlay:
                     if kind == "quit":
                         break
                     if kind == "hide":
-                        _hide_overlay()
+                        scope_wid = cmd[1] if len(cmd) > 1 else None
+                        if scope_wid is None or bound_wid == scope_wid:
+                            _hide_overlay()
                     elif kind == "move":
                         tx, ty, is_click, target_wid, target_bounds = int(cmd[1]), int(cmd[2]), bool(cmd[3]), cmd[4], cmd[5]
                         if not _is_win32_point_visible_on_target(user32, target_wid, tx, ty, int(hwnd), target_bounds, dwmapi=dwmapi):
                             _hide_overlay()
                             continue
+                        last_occ_check = time.monotonic()
+                        last_occ_visible = True
 
                         # Scale cursor cleanly to the target window's DPI
                         desired_sz = CANVAS_SIZE
@@ -574,7 +583,10 @@ class WinVirtualCursorOverlay:
                 now = time.monotonic()
                 while anim_steps and anim_steps[0][0] <= now:
                     _, ax, ay, fidx = anim_steps.pop(0)
-                    if bound_wid and not _is_win32_point_visible_on_target(user32, bound_wid, ax, ay, int(hwnd), bound_bounds, dwmapi=dwmapi):
+                    if bound_wid and (now - last_occ_check) >= 0.06:
+                        last_occ_check = now
+                        last_occ_visible = _is_win32_point_visible_on_target(user32, bound_wid, ax, ay, int(hwnd), bound_bounds, dwmapi=dwmapi)
+                    if bound_wid and not last_occ_visible:
                         if visible:
                             user32.ShowWindow(hwnd, SW_HIDE)
                             visible = False

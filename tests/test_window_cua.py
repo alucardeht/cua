@@ -11,7 +11,18 @@ from unittest.mock import patch
 from PIL import Image
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "computer-use" / "scripts" / "window_cua.py"
+_TESTS_PARENT = Path(__file__).resolve().parents[1]
+SCRIPT = next(
+    (
+        cand
+        for cand in (
+            _TESTS_PARENT / "scripts" / "window_cua.py",
+            _TESTS_PARENT / "skills" / "computer-use" / "scripts" / "window_cua.py",
+        )
+        if cand.is_file()
+    ),
+    _TESTS_PARENT / "scripts" / "window_cua.py",
+)
 SPEC = importlib.util.spec_from_file_location("window_cua", SCRIPT)
 window_cua = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(window_cua)

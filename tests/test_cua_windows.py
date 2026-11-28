@@ -1122,6 +1122,90 @@ class CuaWindowsMcpTests(unittest.TestCase):
             rpc_replies = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
             self.assertEqual([r["id"] for r in rpc_replies], [102, 101])
 
+    def test_vivaldi_ellipsis_tab_guard_aria_tab_web_type_and_nonvisual_poll_timeout(self):
+        # 1. Vivaldi middle-ellipsized title must NOT falsely trip Tab Guard even when a background tab shares a substring
+        full_title = "Configurações da ação de conversão - Brinvia - Google Ads - Vivaldi"
+        ellipsized_title = "Configurações da ação de conver… Brinvia - Google Ads - Vivaldi"
+        self.assertTrue(win_mcp.titles_match_for_tab_guard(full_title, ellipsized_title))
+        self.assertTrue(win_mcp.titles_match_for_tab_guard("(2) " + full_title, ellipsized_title))
+        self.assertFalse(win_mcp.titles_match_for_tab_guard(full_title, "1 HORA - VMZ - YouTube - Vivaldi"))
+
+        tabs_and_page = [
+            {"id": "e1", "role": "TabItem", "label": "Configurações da ação de conversão - Brinvia", "value": "", "bounds": [0, 0, 120, 28], "selected": True, "is_tab": True, "in_web_content": False},
+            {"id": "e2", "role": "TabItem", "label": "Brinvia", "value": "", "bounds": [124, 0, 90, 28], "selected": False, "is_tab": True, "in_web_content": False},
+            {"id": "e3", "role": "TabItem", "label": "YouTube", "value": "", "bounds": [218, 0, 90, 28], "selected": False, "is_tab": True, "in_web_content": False},
+            {"id": "e4", "role": "Button", "label": "Expand", "value": "", "bounds": [100, 120, 120, 32], "enabled": True, "selected": False, "in_web_content": True},
+            {"id": "e5", "role": "Edit", "label": "Web React Input", "value": "", "bounds": [100, 180, 240, 32], "enabled": True, "selected": False, "in_web_content": True},
+            {"id": "e6", "role": "TabItem", "label": "Campaign settings", "value": "", "bounds": [100, 240, 140, 30], "enabled": True, "selected": False, "is_tab": True, "in_web_content": True},
+        ]
+
+        cua_v = make_fake_cua_mod(title=full_title, img_size=(1280, 720))
+        _orig_list = cua_v.list_windows
+
+        def _vivaldi_list():
+            wins = _orig_list()
+            for w in wins:
+                w["app"] = "vivaldi"
+            return wins
+
+        cua_v.list_windows = _vivaldi_list
+        uia_v = FakeUIAWorker(tabs_and_page)
+        srv = win_mcp.CuaWindowsServer(cua_mod=cua_v, uia_worker=uia_v)
+        try:
+            srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": False})
+            # Live title now middle-ellipsized by Vivaldi: must NOT abort with user_switched_tab
+            cua_v.title = ellipsized_title
+            res_same = srv.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "click", "id": "e4"}], "image": "never", "settle_ms": 0},
+            )
+            txt_same = res_same["result"]["content"][0]["text"] if "result" in res_same else res_same["content"][0]["text"]
+            self.assertNotIn("user_switched_tab", txt_same)
+            self.assertIn("ok=True", txt_same)
+
+            # 2. Switching browser tab to YouTube MUST block clicking an in-page ARIA role="tab" ("Campaign settings")
+            cua_v.title = "1 HORA - VMZ - YouTube - Vivaldi"
+            res_aria = srv.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "click", "query": "Campaign settings", "role": "tab"}], "image": "auto", "settle_ms": 0},
+            )
+            txt_aria = res_aria["content"][0]["text"]
+            self.assertIn("tier=user_switched_tab", txt_aria)
+            self.assertIn("--- TAB GUARD ---", txt_aria)
+
+            # 3. Typing into an in_web_content input must NOT use direct UIA ValuePattern.SetValue (preserves React events)
+            cua_v.title = ellipsized_title
+            res_type = srv.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "type", "id": "e5", "value": "React Value"}], "image": "never", "settle_ms": 0},
+            )
+            txt_type = res_type["content"][0]["text"]
+            self.assertIn("tier=tier3_win32_text", txt_type)
+            self.assertNotIn("tier1_uia_value", txt_type)
+
+            # 4. wait_text timeout (uia_poll) on rich DOM page must omit JPEG under image="auto"
+            res_poll = srv.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "wait_text", "query": "__NeverAppears__", "ms": 100}], "image": "auto", "settle_ms": 0},
+            )
+            self.assertEqual(len(res_poll["content"]), 1)
+            self.assertIn("image=omitted", res_poll["content"][0]["text"])
+            self.assertIn("tier=uia_poll", res_poll["content"][0]["text"])
+
+            # 5. Crop-before-scale capture_prepared_pil preserves exact requested crop dimensions
+            cropped = win_mcp.capture_prepared_pil(cua_v, 4242, max_edge=640, crop=[20, 10, 160, 120], target_coord_size=(640, 360))
+            self.assertEqual(cropped.size, (160, 120))
+        finally:
+            srv.close()
+
+        # 6. Per-PID FocusStealPreventer disarm does not clear sibling PID tokens
+        fg = win_mcp.FocusStealPreventer()
+        fg._tokens_by_pid[101] = 1
+        fg._tokens_by_pid[202] = 2
+        fg.disarm(pid=101)
+        self.assertNotIn(101, fg._tokens_by_pid)
+        self.assertEqual(fg._tokens_by_pid.get(202), 2)
+
 
 @unittest.skipUnless(sys.platform == "win32", "Requires Windows desktop")
 class LiveWindowsMcpIntegrationTests(unittest.TestCase):

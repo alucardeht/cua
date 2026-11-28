@@ -30,7 +30,7 @@ from win_capture import (  # noqa: E402
     image_visual_digest,
 )
 from win_coord import ConcurrencyCoordinator  # noqa: E402
-from win_input import FocusStealPreventer, cascade_window_if_overlapping, open_url_background  # noqa: E402
+from win_input import FocusStealPreventer, cascade_window_if_overlapping, open_url_background, titles_match_for_tab_guard  # noqa: E402
 from win_overlay import WinVirtualCursorOverlay  # noqa: E402
 from win_sendinput import is_live_win32  # noqa: E402
 from win_uia import PersistentUIAWorker, UIAEnablementCache  # noqa: E402
@@ -375,8 +375,9 @@ class CuaWindowsServer:
                     img_info = f"image=failed({exc})"
 
             self.cache.set_coord_space(wid, coord_space)
-            title_obs = str(win_info.get("title") or "")[:64]
-            self.cache.set_last_title(wid, title_obs)
+            full_obs_title = str(win_info.get("title") or "")
+            title_obs = full_obs_title[:64]
+            self.cache.set_last_title(wid, full_obs_title)
             ms = (time.perf_counter() - t0) * 1000.0
             crash_tag = " renderer_crashed_or_blank=true" if obs_flat_frame else ""
             header = f'wid={wid} app="{str(win_info.get("app") or "")}" title="{title_obs}" size={bw}x{bh} coord_space={coord_space[0]}x{coord_space[1]} ax_count={len(entries)} {img_info}{crash_tag} latency_ms={ms:.1f}'
@@ -408,12 +409,6 @@ class CuaWindowsServer:
             ax_mode = str(args.get("ax_mode") or "auto").lower()
             last_action = actions[-1] if isinstance(actions[-1], dict) else {}
             last_kind = str(last_action.get("type") or "").strip().lower()
-            if args.get("settle_ms") is not None:
-                settle_ms = max(0, min(5000, int(args["settle_ms"])))
-            elif (not observe_after) or (last_kind in {"wait_ms", "wait_text", "wait_gone", "wait_change"}):
-                settle_ms = 0
-            else:
-                settle_ms = 90
             max_edge = max(384, min(1920, int(args.get("max_edge") or 1280)))
             collage_path = args.get("collage_path")
 
@@ -428,6 +423,30 @@ class CuaWindowsServer:
                 stop_on_error=stop_on_error,
                 agent_id=agent_id,
             )
+            verified_tiers = {
+                "tier3_win32_type_verified",
+                "tier1_uia_value",
+                "already_selected",
+                "tier1_uia_select",
+                "tier1_uia_select_verified",
+                "tier1_uia_toggle_verified",
+                "uia_poll",
+                "timer",
+            }
+            all_steps_verified = bool(logs) and all(
+                bool(item.get("ok")) and str(item.get("tier") or "") in verified_tiers for item in logs
+            )
+            if args.get("settle_ms") is not None:
+                settle_ms = max(0, min(5000, int(args["settle_ms"])))
+            elif (
+                (not observe_after)
+                or ax_fresh
+                or all_steps_verified
+                or (last_kind in {"wait_ms", "wait_text", "wait_gone", "wait_change"})
+            ):
+                settle_ms = 0
+            else:
+                settle_ms = 90
             first_tier = str((logs[0].get("tier") if logs else "") or "")
             is_tab_guard = first_tier == "user_switched_tab"
             is_ownership_blocked = first_tier == "window_owned_by_other_agent"
@@ -437,16 +456,34 @@ class CuaWindowsServer:
 
             win_after = self._find_window(self.cua.list_windows(), wid) or win_info
             bx, by, bw, bh = win_after.get("bounds") or [0, 0, 1280, 720]
-            title_after = str(win_after.get("title") or "")[:64]
+            full_title_after = str(win_after.get("title") or "")
+            title_after = full_title_after[:64]
+            title_stable = bool(prev_title and titles_match_for_tab_guard(prev_title, full_title_after))
             coord_space = compute_coord_space([bx, by, bw, bh], max_edge)
+            eager_capture = observe_after and not skip_post_observe and image_policy == "always"
+            eager_cap_box: list[Any] = [None, None]
+            cap_thread: threading.Thread | None = None
+            if eager_capture:
+                def _run_eager_cap() -> None:
+                    try:
+                        eager_cap_box[0] = capture_jpeg_and_digest(
+                            self.cua, wid, max_edge, target_coord_size=coord_space
+                        )
+                    except Exception as exc:
+                        eager_cap_box[1] = exc
+
+                cap_thread = threading.Thread(target=_run_eager_cap, daemon=True)
+                cap_thread.start()
             if observe_after and not skip_post_observe:
                 if settle_ms == 0 and ax_fresh:
                     cached_after = self.cache.get_entries(wid)
-                    entries = cached_after if cached_after else self._walk_and_cache(win_after, preserve_ids=(prev_title == title_after))
+                    entries = cached_after if cached_after else self._walk_and_cache(win_after, preserve_ids=title_stable)
                 else:
-                    entries = self._walk_and_cache(win_after, preserve_ids=bool(prev_title and prev_title == title_after))
+                    entries = self._walk_and_cache(win_after, preserve_ids=title_stable)
             else:
                 entries = []
+            if cap_thread is not None:
+                cap_thread.join()
             non_visual_fail_tiers = {
                 "target_not_found",
                 "missing_query",
@@ -462,6 +499,7 @@ class CuaWindowsServer:
                 "window_owned_by_other_agent",
                 "pid_lock_timeout",
                 "hid_lock_timeout",
+                "uia_poll",
             }
             any_failed = any(not bool(item.get("ok")) for item in logs)
             has_visual_failure = any(
@@ -470,7 +508,7 @@ class CuaWindowsServer:
             )
             diff_body: str | None = None
             if observe_after and not skip_post_observe:
-                if ax_mode == "diff" or (ax_mode == "auto" and prev_entries and prev_title == title_after and not any_failed):
+                if ax_mode == "diff" or (ax_mode == "auto" and prev_entries and title_stable and not any_failed):
                     diff_body = format_ax_diff(prev_entries, entries, win_size=(bw, bh), coord_space=coord_space)
             ax_diff_unchanged = bool(diff_body is not None and ("(no AX changes)" in diff_body or "(no DOM changes)" in diff_body))
             visual_mutating_kinds = {"click", "select", "key", "scroll", "drag", "stroke", "path", "ax_action", "hover", "select_file"}
@@ -497,9 +535,15 @@ class CuaWindowsServer:
             act_flat_frame = False
             if need_image:
                 try:
-                    jpeg_bytes, iw, ih, src_kind, _, visual_digest, is_flat = capture_jpeg_and_digest(
-                        self.cua, wid, max_edge, target_coord_size=coord_space
-                    )
+                    if eager_capture:
+                        if eager_cap_box[1] is not None:
+                            raise eager_cap_box[1]
+                        cap_tuple = eager_cap_box[0]
+                    else:
+                        cap_tuple = capture_jpeg_and_digest(
+                            self.cua, wid, max_edge, target_coord_size=coord_space
+                        )
+                    jpeg_bytes, iw, ih, src_kind, _, visual_digest, is_flat = cap_tuple
                     coord_space = (iw, ih)
                     with self._digest_lock:
                         self._last_visual_digest[wid] = visual_digest
@@ -540,7 +584,7 @@ class CuaWindowsServer:
 
             if observe_after and not skip_post_observe:
                 self.cache.set_coord_space(wid, coord_space)
-                self.cache.set_last_title(wid, title_after)
+                self.cache.set_last_title(wid, full_title_after)
             ms = (time.perf_counter() - t0) * 1000.0
 
             def _fmt_log(item: dict[str, Any]) -> str:
@@ -586,7 +630,7 @@ class CuaWindowsServer:
                 with self._digest_lock:
                     self._last_visual_digest.pop(wid, None)
                 if self.overlay is not None:
-                    self.overlay.hide_now()
+                    self.overlay.hide_now(window_id=wid)
                 self.coord.release_lease(wid)
                 return {"content": [{"type": "text", "text": f"closed window_id={wid}"}], "isError": False}
 
@@ -597,8 +641,8 @@ class CuaWindowsServer:
                     self.uia.clear(w)
                     with self._digest_lock:
                         self._last_visual_digest.pop(w, None)
-                if self.overlay is not None and owned:
-                    self.overlay.hide_now()
+                    if self.overlay is not None:
+                        self.overlay.hide_now(window_id=w)
                 list_str = ",".join(str(w) for w in owned)
                 return {"content": [{"type": "text", "text": f"closed agent_id={agent_id} windows=[{list_str}]"}], "isError": False}
 
@@ -671,15 +715,18 @@ def _write_jsonrpc(
 
 def _process_rpc_message(
     server: CuaWindowsServer,
-    msg_bytes: bytes,
+    msg_or_bytes: bytes | dict[str, Any],
     out_stream: Any,
     content_length_mode: bool,
     write_lock: threading.Lock | None = None,
 ) -> None:
-    try:
-        msg = json.loads(msg_bytes.decode("utf-8"))
-    except Exception:
-        return
+    if isinstance(msg_or_bytes, dict):
+        msg = msg_or_bytes
+    else:
+        try:
+            msg = json.loads(msg_or_bytes.decode("utf-8"))
+        except Exception:
+            return
     if not isinstance(msg, dict) or "id" not in msg:
         return
     req_id = msg["id"]
@@ -726,12 +773,12 @@ def _process_rpc_message(
         )
 
 
-def _is_tool_call_frame(msg_bytes: bytes) -> bool:
+def _parse_rpc_frame(msg_bytes: bytes) -> dict[str, Any] | None:
     try:
         obj = json.loads(msg_bytes.decode("utf-8"))
-        return isinstance(obj, dict) and obj.get("method") == "tools/call"
+        return obj if isinstance(obj, dict) else None
     except Exception:
-        return False
+        return None
 
 
 def serve_stdio(server: CuaWindowsServer, in_stream: Any = None, out_stream: Any = None) -> None:
@@ -766,17 +813,23 @@ def serve_stdio(server: CuaWindowsServer, in_stream: Any = None, out_stream: Any
                 body = reader.read(length)
                 if len(body) < length:
                     break
-                if _is_tool_call_frame(body):
+                parsed = _parse_rpc_frame(body)
+                if parsed is None:
+                    continue
+                if parsed.get("method") == "tools/call":
                     futures = [f for f in futures if not f.done()]
-                    futures.append(pool.submit(_process_rpc_message, server, body, writer, True, write_lock))
+                    futures.append(pool.submit(_process_rpc_message, server, parsed, writer, True, write_lock))
                 else:
-                    _process_rpc_message(server, body, writer, content_length_mode=True, write_lock=write_lock)
+                    _process_rpc_message(server, parsed, writer, content_length_mode=True, write_lock=write_lock)
             else:
-                if _is_tool_call_frame(stripped):
+                parsed = _parse_rpc_frame(stripped)
+                if parsed is None:
+                    continue
+                if parsed.get("method") == "tools/call":
                     futures = [f for f in futures if not f.done()]
-                    futures.append(pool.submit(_process_rpc_message, server, stripped, writer, False, write_lock))
+                    futures.append(pool.submit(_process_rpc_message, server, parsed, writer, False, write_lock))
                 else:
-                    _process_rpc_message(server, stripped, writer, content_length_mode=False, write_lock=write_lock)
+                    _process_rpc_message(server, parsed, writer, content_length_mode=False, write_lock=write_lock)
     finally:
         for fut in futures:
             try:
