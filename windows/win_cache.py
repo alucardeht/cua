@@ -251,6 +251,15 @@ class ElementCache:
         with self._lock:
             return self._last_title.get(int(window_id))
 
+    def cached_window_ids(self) -> set[int]:
+        with self._lock:
+            return (
+                set(self._by_window.keys())
+                | set(self._all_tabs.keys())
+                | set(self._coord_space.keys())
+                | set(self._last_title.keys())
+            )
+
     def clear(self, window_id: int | None = None) -> None:
         with self._lock:
             if window_id is None:

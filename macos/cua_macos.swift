@@ -554,6 +554,13 @@ private final class CaptureManager: @unchecked Sendable {
         }
     }
 
+    func activeWindowIDs() -> Set<Int> {
+        lock.lock()
+        let ids = Set(slots.keys).union(lastRoiHashByWindow.keys)
+        lock.unlock()
+        return ids
+    }
+
     func closeStream(windowID: Int? = nil) {
         var toStop: [StreamSlot] = []
         lock.lock()
@@ -1263,6 +1270,16 @@ private final class AXCache: @unchecked Sendable {
         let el = lastWebAreaByWindow[windowID]
         lock.unlock()
         return el
+    }
+
+    func cachedWindowIDs() -> Set<Int> {
+        lock.lock()
+        let ids = Set(entriesByWindow.keys)
+            .union(allTabsByWindow.keys)
+            .union(coordSpaceByWindow.keys)
+            .union(lastTitleByWindow.keys)
+        lock.unlock()
+        return ids
     }
 
     func clear(windowID: Int? = nil) {
@@ -2406,7 +2423,8 @@ private final class VirtualCursorHost {
     // Persistent window/tab binding + smooth visibility fade + idle auto-hide
     private var boundWindowID: Int? = nil
     private var boundTabTitle: String = ""
-    private var batchExecuting = false
+    private var batchDepth = 0
+    private var batchExecuting: Bool { batchDepth > 0 }
     private var desiredOpacity: Float = 0.0
     private var currentOpacity: Float = 0.0
     private var lastTickTime: CFTimeInterval = 0
@@ -2679,9 +2697,11 @@ private final class VirtualCursorHost {
     }
 
     func setBatchExecuting(_ active: Bool) {
-        batchExecuting = active
         if active {
+            batchDepth += 1
             lastActionTime = CACurrentMediaTime()
+        } else {
+            batchDepth = max(0, batchDepth - 1)
         }
     }
 
@@ -3497,6 +3517,375 @@ private func waitForUserInputPause(minIdleSec: Double = 0.26, maxWaitSec: Double
     return recentPhysicalUserInputSeconds() >= minIdleSec
 }
 
+@_silgen_name("flock")
+private func c_flock(_ fd: Int32, _ operation: Int32) -> Int32
+
+private final class FileLockHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    func unlock() {
+        lock.lock()
+        let cur = fd
+        fd = -1
+        lock.unlock()
+        if cur >= 0 {
+            _ = c_flock(cur, LOCK_UN)
+            _ = Darwin.close(cur)
+        }
+    }
+
+    deinit {
+        unlock()
+    }
+}
+
+private final class ConcurrencyCoordinator: @unchecked Sendable {
+    static let shared = ConcurrencyCoordinator()
+
+    private struct LeaseRecord {
+        var owner: String
+        var appPID: Int32
+        var mcpPID: Int32
+        var updatedAt: Double
+    }
+
+    private struct ActivityRecord {
+        var mcpPID: Int32
+        var updatedAt: Double
+    }
+
+    private struct CoordState {
+        var hidEpoch: UInt64 = 0
+        var pidEpochs: [String: UInt64] = [:]
+        var leases: [String: LeaseRecord] = [:]
+        var activity: [String: ActivityRecord] = [:]
+    }
+
+    let baseDir: String
+    private let statePath: String
+    private let leaseTTLSec: Double = 180.0
+    private let activityRetentionSec: Double = 60.0
+
+    init(directory: String? = nil) {
+        if let dir = directory, !dir.isEmpty {
+            baseDir = dir
+        } else if let envDir = ProcessInfo.processInfo.environment["CUA_COORD_DIR"], !envDir.isEmpty {
+            baseDir = envDir
+        } else {
+            baseDir = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("cua-coord-\(getuid())")
+                .path
+        }
+        statePath = URL(fileURLWithPath: baseDir).appendingPathComponent("state.json").path
+        ensureDir()
+    }
+
+    static func sanitizeAgentID(_ raw: String?) -> String? {
+        guard let raw = raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var out = ""
+        out.reserveCapacity(min(trimmed.count, 64))
+        for scalar in trimmed.unicodeScalars {
+            if out.count >= 64 { break }
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F { continue }
+            if scalar == "\"" || scalar == "'" || scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" {
+                out.append("_")
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        let clean = out.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return clean.isEmpty ? nil : clean
+    }
+
+    private func ensureDir() {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: baseDir) {
+            try? fm.createDirectory(atPath: baseDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        _ = chmod(baseDir, 0o700)
+    }
+
+    private func acquireFileLock(name: String, timeoutSec: Double) -> FileLockHandle? {
+        ensureDir()
+        let path = URL(fileURLWithPath: baseDir).appendingPathComponent(name).path
+        let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if fd < 0 { return nil }
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSec))
+        while true {
+            if c_flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                return FileLockHandle(fd: fd)
+            }
+            let err = errno
+            if err != EWOULDBLOCK && err != EAGAIN && err != EINTR {
+                _ = Darwin.close(fd)
+                return nil
+            }
+            if Date() >= deadline {
+                _ = Darwin.close(fd)
+                return nil
+            }
+            usleep(15_000)
+        }
+    }
+
+    private static func isProcessAlive(_ pid: Int32) -> Bool {
+        if pid <= 0 { return false }
+        if pid == getpid() { return true }
+        if Darwin.kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    private func readStateUnlocked() -> CoordState {
+        var st = CoordState()
+        guard let data = FileManager.default.contents(atPath: statePath),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return st
+        }
+        if let he = (raw["hid_epoch"] as? NSNumber)?.uint64Value {
+            st.hidEpoch = he
+        }
+        if let pe = raw["pid_epochs"] as? [String: NSNumber] {
+            for (k, v) in pe {
+                st.pidEpochs[k] = v.uint64Value
+            }
+        }
+        if let ls = raw["leases"] as? [String: [String: Any]] {
+            for (k, v) in ls {
+                if let owner = v["owner"] as? String, !owner.isEmpty {
+                    st.leases[k] = LeaseRecord(
+                        owner: owner,
+                        appPID: (v["app_pid"] as? NSNumber)?.int32Value ?? 0,
+                        mcpPID: (v["mcp_pid"] as? NSNumber)?.int32Value ?? 0,
+                        updatedAt: (v["updated_at"] as? NSNumber)?.doubleValue ?? 0.0
+                    )
+                }
+            }
+        }
+        if let act = raw["activity"] as? [String: [String: Any]] {
+            for (k, v) in act {
+                st.activity[k] = ActivityRecord(
+                    mcpPID: (v["mcp_pid"] as? NSNumber)?.int32Value ?? 0,
+                    updatedAt: (v["updated_at"] as? NSNumber)?.doubleValue ?? 0.0
+                )
+            }
+        }
+        return st
+    }
+
+    private func writeStateLocked(_ st: CoordState) {
+        var leasesObj: [String: Any] = [:]
+        for (k, rec) in st.leases {
+            leasesObj[k] = [
+                "owner": rec.owner,
+                "app_pid": Int(rec.appPID),
+                "mcp_pid": Int(rec.mcpPID),
+                "updated_at": rec.updatedAt
+            ]
+        }
+        var actObj: [String: Any] = [:]
+        for (k, rec) in st.activity {
+            actObj[k] = [
+                "mcp_pid": Int(rec.mcpPID),
+                "updated_at": rec.updatedAt
+            ]
+        }
+        var peObj: [String: Any] = [:]
+        for (k, v) in st.pidEpochs {
+            peObj[k] = NSNumber(value: v)
+        }
+        let dict: [String: Any] = [
+            "hid_epoch": NSNumber(value: st.hidEpoch),
+            "pid_epochs": peObj,
+            "leases": leasesObj,
+            "activity": actObj
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []) else { return }
+        let tmpPath = "\(statePath).tmp.\(getpid()).\(DispatchTime.now().uptimeNanoseconds)"
+        let tmpURL = URL(fileURLWithPath: tmpPath)
+        do {
+            try data.write(to: tmpURL, options: [])
+            _ = chmod(tmpPath, 0o600)
+            if Darwin.rename(tmpPath, statePath) != 0 {
+                try? FileManager.default.removeItem(at: tmpURL)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+        }
+    }
+
+    private func reapStale(_ st: inout CoordState, now: Double) {
+        st.leases = st.leases.filter { _, rec in
+            (now - rec.updatedAt) <= leaseTTLSec && Self.isProcessAlive(rec.mcpPID)
+        }
+        st.activity = st.activity.filter { _, rec in
+            (now - rec.updatedAt) <= activityRetentionSec && Self.isProcessAlive(rec.mcpPID)
+        }
+        if st.pidEpochs.count > 64 {
+            st.pidEpochs = st.pidEpochs.filter { k, _ in
+                if let p = Int32(k) { return Self.isProcessAlive(p) }
+                return false
+            }
+        }
+    }
+
+    @discardableResult
+    private func mutateState<T>(_ body: (inout CoordState, Double) -> T) -> T {
+        let now = Date().timeIntervalSince1970
+        let guardLock = acquireFileLock(name: "state.lock", timeoutSec: 5.0)
+        defer { guardLock?.unlock() }
+        var st = readStateUnlocked()
+        reapStale(&st, now: now)
+        let res = body(&st, now)
+        writeStateLocked(st)
+        return res
+    }
+
+    // Strict lock hierarchy: Level 1 (HIDLock) -> Level 2 (PIDLock) -> Level 3 (state.lock)
+    func acquireHIDLock(timeoutSec: Double = 15.0) -> FileLockHandle? {
+        guard let handle = acquireFileLock(name: "hid.lock", timeoutSec: timeoutSec) else {
+            return nil
+        }
+        mutateState { st, _ in
+            st.hidEpoch &+= 1
+        }
+        return handle
+    }
+
+    func acquirePIDLock(pid: Int32, timeoutSec: Double = 15.0) -> FileLockHandle? {
+        let safePID = max(Int32(0), pid)
+        guard let handle = acquireFileLock(name: "pid-\(safePID).lock", timeoutSec: timeoutSec) else {
+            return nil
+        }
+        mutateState { st, _ in
+            let key = String(safePID)
+            st.pidEpochs[key] = (st.pidEpochs[key] ?? 0) &+ 1
+        }
+        return handle
+    }
+
+    func currentEpochs(forPID pid: Int32) -> (hid: UInt64, pid: UInt64) {
+        let st = readStateUnlocked()
+        return (st.hidEpoch, st.pidEpochs[String(max(Int32(0), pid))] ?? 0)
+    }
+
+    func claimOrRefreshLease(windowID: Int, appPID: Int32, agentID: String?, requireOwnership: Bool) -> (ok: Bool, conflictOwner: String?) {
+        let widKey = String(windowID)
+        let myPID = getpid()
+        let cleanAgent = Self.sanitizeAgentID(agentID)
+        return mutateState { st, now in
+            if let existing = st.leases[widKey] {
+                if cleanAgent == existing.owner {
+                    st.leases[widKey] = LeaseRecord(owner: existing.owner, appPID: appPID, mcpPID: myPID, updatedAt: now)
+                    st.activity[widKey] = ActivityRecord(mcpPID: myPID, updatedAt: now)
+                    return (true, nil)
+                }
+                if requireOwnership {
+                    return (false, existing.owner)
+                }
+                st.activity[widKey] = ActivityRecord(mcpPID: myPID, updatedAt: now)
+                return (true, existing.owner)
+            }
+            if let aid = cleanAgent {
+                st.leases[widKey] = LeaseRecord(owner: aid, appPID: appPID, mcpPID: myPID, updatedAt: now)
+            }
+            st.activity[widKey] = ActivityRecord(mcpPID: myPID, updatedAt: now)
+            return (true, nil)
+        }
+    }
+
+    func releaseLease(windowID: Int) {
+        let widKey = String(windowID)
+        mutateState { st, _ in
+            st.leases.removeValue(forKey: widKey)
+            st.activity.removeValue(forKey: widKey)
+        }
+    }
+
+    func releaseLeases(forAgentID agentID: String) -> [Int] {
+        guard let clean = Self.sanitizeAgentID(agentID) else { return [] }
+        return mutateState { st, _ in
+            var owned: [Int] = []
+            for (k, rec) in st.leases where rec.owner == clean {
+                if let wid = Int(k) {
+                    owned.append(wid)
+                }
+            }
+            owned.sort()
+            for wid in owned {
+                let k = String(wid)
+                st.leases.removeValue(forKey: k)
+                st.activity.removeValue(forKey: k)
+            }
+            return owned
+        }
+    }
+
+    func clearAllLeases() {
+        mutateState { st, _ in
+            st.leases.removeAll()
+            st.activity.removeAll()
+        }
+    }
+
+    func allLeaseOwners() -> [Int: String] {
+        let now = Date().timeIntervalSince1970
+        var st = readStateUnlocked()
+        reapStale(&st, now: now)
+        var out: [Int: String] = [:]
+        for (k, rec) in st.leases {
+            if let wid = Int(k) {
+                out[wid] = rec.owner
+            }
+        }
+        return out
+    }
+
+    func activeLeasedWindows(forAppPID pid: Int32, excludingWindowID: Int) -> [Int] {
+        let now = Date().timeIntervalSince1970
+        var st = readStateUnlocked()
+        reapStale(&st, now: now)
+        var out: [Int] = []
+        for (k, rec) in st.leases {
+            if rec.appPID == pid, let wid = Int(k), wid != excludingWindowID {
+                out.append(wid)
+            }
+        }
+        return out.sorted()
+    }
+
+    func protectedWindowIDs(excludingAgentID: String? = nil, recentActivitySec: Double = 30.0) -> Set<Int> {
+        let now = Date().timeIntervalSince1970
+        let myPID = getpid()
+        let excl = Self.sanitizeAgentID(excludingAgentID)
+        var st = readStateUnlocked()
+        reapStale(&st, now: now)
+        var protected: Set<Int> = []
+        for (k, rec) in st.leases {
+            if excl == nil || rec.owner != excl {
+                if let wid = Int(k) {
+                    protected.insert(wid)
+                }
+            }
+        }
+        for (k, rec) in st.activity {
+            if rec.mcpPID != myPID && (now - rec.updatedAt) <= recentActivitySec {
+                if let wid = Int(k) {
+                    protected.insert(wid)
+                }
+            }
+        }
+        return protected
+    }
+}
+
 private final class FocusStealPreventer: @unchecked Sendable {
     static let shared = FocusStealPreventer()
 
@@ -3512,6 +3901,8 @@ private final class FocusStealPreventer: @unchecked Sendable {
     private var guardedPID: Int32 = 0
     private var restorePID: Int32 = 0
     private var leaseToken: UInt64 = 0
+    private var leaseHidEpoch: UInt64 = 0
+    private var leasePidEpoch: UInt64 = 0
     private var leaseStartCursor: CGPoint? = nil
     private var observer: NSObjectProtocol?
 
@@ -3539,6 +3930,11 @@ private final class FocusStealPreventer: @unchecked Sendable {
         return recentPhysicalUserInputSeconds() < 0.28
     }
 
+    private func epochsStillCurrent(pid: Int32, hidEpoch: UInt64, pidEpoch: UInt64) -> Bool {
+        let cur = ConcurrencyCoordinator.shared.currentEpochs(forPID: pid)
+        return cur.hid == hidEpoch && cur.pid == pidEpoch
+    }
+
     private func restoreFrontApp(pid: Int32) {
         NSRunningApplication(processIdentifier: pid)?.activate(options: [])
         usleep(20_000)
@@ -3552,6 +3948,7 @@ private final class FocusStealPreventer: @unchecked Sendable {
     func beginLease(guardedPID: Int32, restorePID: Int32, maxSeconds: TimeInterval = 2.5) {
         guard guardedPID > 0, restorePID > 0, guardedPID != restorePID else { return }
         let startCursor = CGEvent(source: nil)?.location
+        let epochs = ConcurrencyCoordinator.shared.currentEpochs(forPID: guardedPID)
         lock.lock()
         ensureObserverLocked()
         if activeDepth == 0 {
@@ -3559,6 +3956,8 @@ private final class FocusStealPreventer: @unchecked Sendable {
         }
         activeDepth += 1
         leaseToken &+= 1
+        leaseHidEpoch = epochs.hid
+        leasePidEpoch = epochs.pid
         self.guardedPID = guardedPID
         self.restorePID = restorePID
         armedUntil = Date().addingTimeInterval(maxSeconds)
@@ -3568,12 +3967,16 @@ private final class FocusStealPreventer: @unchecked Sendable {
     func endLease(guardedPID: Int32, restorePID: Int32, trailingMs: Int = 480) {
         var shouldTrailingGuard = false
         var scheduledToken: UInt64 = 0
+        var capturedHidEpoch: UInt64 = 0
+        var capturedPidEpoch: UInt64 = 0
         var startCursor: CGPoint? = nil
         lock.lock()
         activeDepth = max(0, activeDepth - 1)
         if activeDepth == 0 && self.guardedPID == guardedPID && self.restorePID == restorePID {
             armedUntil = Date().addingTimeInterval(Double(trailingMs) / 1000.0)
             scheduledToken = leaseToken
+            capturedHidEpoch = leaseHidEpoch
+            capturedPidEpoch = leasePidEpoch
             startCursor = leaseStartCursor
             shouldTrailingGuard = true
         }
@@ -3581,6 +3984,7 @@ private final class FocusStealPreventer: @unchecked Sendable {
 
         guard shouldTrailingGuard else { return }
         if !userIntervened(from: startCursor),
+           epochsStillCurrent(pid: guardedPID, hidEpoch: capturedHidEpoch, pidEpoch: capturedPidEpoch),
            SkyLightBridge.shared.liveFrontmostPID() == guardedPID {
             restoreFrontApp(pid: restorePID)
         }
@@ -3588,13 +3992,19 @@ private final class FocusStealPreventer: @unchecked Sendable {
             let capturedToken = scheduledToken
             let gPid = guardedPID
             let rPid = restorePID
+            let hidEp = capturedHidEpoch
+            let pidEp = capturedPidEpoch
             DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
                 guard let self = self else { return }
                 self.lock.lock()
                 let stillArmed = (self.leaseToken == capturedToken && self.activeDepth == 0 && Date() <= self.armedUntil && self.guardedPID == gPid && self.restorePID == rPid)
                 let curStart = self.leaseStartCursor
                 self.lock.unlock()
-                guard stillArmed, !self.userIntervened(from: curStart) else { return }
+                guard stillArmed,
+                      !self.userIntervened(from: curStart),
+                      self.epochsStillCurrent(pid: gPid, hidEpoch: hidEp, pidEpoch: pidEp) else {
+                    return
+                }
                 if SkyLightBridge.shared.liveFrontmostPID() == gPid {
                     self.restoreFrontApp(pid: rPid)
                 }
@@ -3609,6 +4019,8 @@ private final class FocusStealPreventer: @unchecked Sendable {
         armedUntil = .distantPast
         guardedPID = 0
         restorePID = 0
+        leaseHidEpoch = 0
+        leasePidEpoch = 0
         leaseStartCursor = nil
         lock.unlock()
     }
@@ -3621,13 +4033,18 @@ private final class FocusStealPreventer: @unchecked Sendable {
         let active = (activeDepth > 0 || Date() <= armedUntil)
         let gPid = guardedPID
         let rPid = restorePID
+        let hidEp = leaseHidEpoch
+        let pidEp = leasePidEpoch
         let curStart = leaseStartCursor
         lock.unlock()
 
         guard active, gPid > 0, rPid > 0, app.processIdentifier == gPid else {
             return
         }
-        guard !userIntervened(from: curStart) else { return }
+        guard !userIntervened(from: curStart),
+              epochsStillCurrent(pid: gPid, hidEpoch: hidEp, pidEpoch: pidEp) else {
+            return
+        }
         restoreFrontApp(pid: rPid)
     }
 }
@@ -4475,13 +4892,34 @@ private func anyHIDIdleSeconds() -> Double {
     return recentPhysicalUserInputSeconds()
 }
 
-private func runTier4ForegroundAssist(winInfo: WinInfo, _ body: () -> Bool) -> (ok: Bool, userActiveAborted: Bool) {
+private func runTier4ForegroundAssist(
+    winInfo: WinInfo,
+    acquireLocks: Bool = true,
+    _ body: () -> Bool
+) -> (ok: Bool, userActiveAborted: Bool, lockTimedOut: Bool) {
+    var hidLock: FileLockHandle? = nil
+    var pidLock: FileLockHandle? = nil
+    if acquireLocks {
+        guard let hl = ConcurrencyCoordinator.shared.acquireHIDLock(timeoutSec: 15.0) else {
+            return (false, false, true)
+        }
+        hidLock = hl
+        guard let pl = ConcurrencyCoordinator.shared.acquirePIDLock(pid: winInfo.pid, timeoutSec: 15.0) else {
+            hl.unlock()
+            return (false, false, true)
+        }
+        pidLock = pl
+    }
+    defer {
+        pidLock?.unlock()
+        hidLock?.unlock()
+    }
     let idle = anyHIDIdleSeconds()
     if idle < 0.35 {
         usleep(450_000)
         let idleAfter = anyHIDIdleSeconds()
         if idleAfter < 0.30 {
-            return (false, true)
+            return (false, true, false)
         }
     }
     let prevPID = SkyLightBridge.shared.liveFrontmostPID()
@@ -4519,12 +4957,12 @@ private func runTier4ForegroundAssist(winInfo: WinInfo, _ body: () -> Bool) -> (
         }
     }
     guard SkyLightBridge.shared.liveFrontmostPID() == winInfo.pid else {
-        return (false, false)
+        return (false, false, false)
     }
     let ok = body()
     expectedLastWarp = CGEvent(source: nil)?.location
     usleep(30_000)
-    return (ok, false)
+    return (ok, false, false)
 }
 
 private func isTextInputRole(_ role: String) -> Bool {
@@ -4776,7 +5214,46 @@ private func detectUserSwitchedTab(winInfo: WinInfo, prevEntries: [AXElemEntry],
     return nil
 }
 
-private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], allowActivate: Bool, maxEdge: Int, stopOnError: Bool = true) -> (logs: [[String: Any]], captures: [(CGImage, String)], axFresh: Bool, hadCanvasDraw: Bool) {
+private func executeBatchActions(
+    winInfo: WinInfo,
+    actions: [[String: Any]],
+    allowActivate: Bool,
+    maxEdge: Int,
+    stopOnError: Bool = true,
+    agentID: String? = nil
+) -> (logs: [[String: Any]], captures: [(CGImage, String)], axFresh: Bool, hadCanvasDraw: Bool) {
+    let nonMutatingKinds: Set<String> = ["wait_ms", "wait_text", "wait_gone", "wait_change", "capture"]
+    var firstMutatingKind: String? = nil
+    for raw in actions {
+        let k: String = (raw["click"] is String) ? "click" : (raw["type"] as? String ?? "").lowercased()
+        if !nonMutatingKinds.contains(k) {
+            firstMutatingKind = k
+            break
+        }
+    }
+    let leaseCheck = ConcurrencyCoordinator.shared.claimOrRefreshLease(
+        windowID: winInfo.windowID,
+        appPID: winInfo.pid,
+        agentID: agentID,
+        requireOwnership: firstMutatingKind != nil
+    )
+    if !leaseCheck.ok {
+        let ownerName = leaseCheck.conflictOwner ?? "other"
+        var leaseLogs: [[String: Any]] = [[
+            "type": firstMutatingKind ?? "act",
+            "ok": false,
+            "tier": "window_owned_by_other_agent",
+            "detail": "owner=\(ownerName)"
+        ]]
+        if stopOnError && actions.count > 1 {
+            for rem in actions.dropFirst() {
+                let remKind: String = (rem["click"] is String) ? "click" : (rem["type"] as? String ?? "?").lowercased()
+                leaseLogs.append(["type": remKind, "ok": false, "tier": "skipped_after_failure"])
+            }
+        }
+        return (leaseLogs, [], false, false)
+    }
+
     let tabGuardPrevEntries = AXCache.shared.getEntries(windowID: winInfo.windowID)
     let tabGuardPrevTitle = AXCache.shared.getLastTitle(windowID: winInfo.windowID)
     if let blockedKind = detectUserSwitchedTab(winInfo: winInfo, prevEntries: tabGuardPrevEntries, prevTitle: tabGuardPrevTitle, actions: actions) {
@@ -4801,6 +5278,22 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
     var cacheDirty = false
     var axFresh = false
     var hadCanvasDraw = false
+
+    // Lazy per-PID coordination lock (Level 2); released before any Level 1 HID lock or long wait to keep AB-BA deadlocks impossible
+    var pidLockHandle: FileLockHandle? = nil
+    @discardableResult
+    func ensurePIDLock() -> Bool {
+        if pidLockHandle != nil { return true }
+        guard let h = ConcurrencyCoordinator.shared.acquirePIDLock(pid: winInfo.pid, timeoutSec: 15.0) else {
+            return false
+        }
+        pidLockHandle = h
+        return true
+    }
+    func releasePIDLock() {
+        pidLockHandle?.unlock()
+        pidLockHandle = nil
+    }
 
     // Batch-level focus lease & Chromium (-1,-1) primer state so multi-step forms/modals avoid per-step focus churn
     var batchFocusActive = false
@@ -4886,6 +5379,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
     VirtualCursorOverlay.shared.setBatchExecuting(true)
     defer {
         releaseBatchFocus()
+        releasePIDLock()
         VirtualCursorOverlay.shared.setBatchExecuting(false)
     }
 
@@ -4927,16 +5421,22 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
         let nth = step["nth"] as? Int ?? 0
 
         if kind == "wait_ms" {
-            releaseSamePidMicroLeaseIfNeeded()
-            axFresh = false
             let ms = max(10, min(5000, step["ms"] as? Int ?? 200))
+            if ms > 250 {
+                releaseBatchFocus()
+                releasePIDLock()
+            } else {
+                releaseSamePidMicroLeaseIfNeeded()
+            }
+            axFresh = false
             usleep(useconds_t(ms) * 1000)
             if !appendStepLog(["type": "wait_ms", "ms": ms, "ok": true, "tier": "timer"], stepIndex: stepIdx) { break }
             continue
         }
 
         if kind == "wait_text" || kind == "wait_gone" {
-            releaseSamePidMicroLeaseIfNeeded()
+            releaseBatchFocus()
+            releasePIDLock()
             let targetQ = (query ?? (step["text"] as? String) ?? (step["value"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if targetQ.isEmpty {
                 if !appendStepLog(["type": kind, "query": "", "ok": false, "tier": "missing_query"], stepIndex: stepIdx) { break }
@@ -4964,7 +5464,8 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
         }
 
         if kind == "wait_change" {
-            releaseSamePidMicroLeaseIfNeeded()
+            releaseBatchFocus()
+            releasePIDLock()
             let rawTimeout = (step["timeout_ms"] as? NSNumber)?.intValue ?? (step["ms"] as? NSNumber)?.intValue ?? 2500
             let timeoutMs = max(100, min(8000, rawTimeout))
             let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
@@ -4991,6 +5492,21 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             continue
         }
 
+        let stepExplicitFG = (step["foreground"] as? Bool ?? false) && allowActivate
+        if !nonMutatingKinds.contains(kind) && kind != "select_file" && !stepExplicitFG {
+            if kind == "key" {
+                let previewKey = step["value"] as? String ?? (step["key"] as? String ?? "")
+                if resolveKeySpec(previewKey) == nil {
+                    if !appendStepLog(["type": "key", "key": previewKey, "ok": false, "tier": "unknown_key", "detail": "key=\(previewKey)"], stepIndex: stepIdx) { break }
+                    continue
+                }
+            }
+            if !ensurePIDLock() {
+                if !appendStepLog(["type": kind, "ok": false, "tier": "pid_lock_timeout"], stepIndex: stepIdx) { break }
+                continue
+            }
+        }
+
         if kind == "key" {
             let keySpec = step["value"] as? String ?? (step["key"] as? String ?? "")
             let explicitFG = step["foreground"] as? Bool ?? false
@@ -5008,11 +5524,12 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             var tier = "tier3_skylight_key"
             if explicitFG && allowActivate {
                 releaseBatchFocus()
+                releasePIDLock()
                 let res = runTier4ForegroundAssist(winInfo: winInfo) {
                     postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: true, manageFocus: false, holdMs: holdMs)
                 }
                 ok = res.ok
-                tier = res.userActiveAborted ? "aborted_user_active" : "tier4_foreground"
+                tier = res.lockTimedOut ? "hid_lock_timeout" : (res.userActiveAborted ? "aborted_user_active" : "tier4_foreground")
             } else {
                 if !acquireBatchFocus() {
                     ok = false
@@ -5021,11 +5538,12 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                     ok = postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: false, manageFocus: false, holdMs: holdMs)
                     if !ok && allowActivate {
                         releaseBatchFocus()
+                        releasePIDLock()
                         let res = runTier4ForegroundAssist(winInfo: winInfo) {
                             postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: true, manageFocus: false, holdMs: holdMs)
                         }
                         ok = res.ok
-                        tier = res.userActiveAborted ? "aborted_user_active" : "tier4_foreground"
+                        tier = res.lockTimedOut ? "hid_lock_timeout" : (res.userActiveAborted ? "aborted_user_active" : "tier4_foreground")
                     } else if isCmdShortcut && nextKind.isEmpty {
                         releaseBatchFocus()
                     }
@@ -5149,100 +5667,119 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                 return false
             }
 
-            let hadTrigger = (matched != nil || (relX != nil && relY != nil))
-            var sheetDetected = hasOpenFileSheet()
-            if hadTrigger {
-                var trigClicked = false
-                if let m = matched, getMatchedActions().contains("AXPress") {
-                    if let rx = relX, let ry = relY {
+            // Serialize trigger click + NSOpenPanel under Level 1 HID -> Level 2 PID locks
+            releaseBatchFocus()
+            releasePIDLock()
+            guard let sfHIDLock = ConcurrencyCoordinator.shared.acquireHIDLock(timeoutSec: 15.0) else {
+                if !appendStepLog(["type": "select_file", "path": absPath, "ok": false, "tier": "hid_lock_timeout"], stepIndex: stepIdx) { break }
+                continue
+            }
+            guard let sfPIDLock = ConcurrencyCoordinator.shared.acquirePIDLock(pid: winInfo.pid, timeoutSec: 15.0) else {
+                sfHIDLock.unlock()
+                if !appendStepLog(["type": "select_file", "path": absPath, "ok": false, "tier": "pid_lock_timeout"], stepIndex: stepIdx) { break }
+                continue
+            }
+            let sfOutcome: (ok: Bool, tier: String) = {
+                defer {
+                    releaseBatchFocus()
+                    sfPIDLock.unlock()
+                    sfHIDLock.unlock()
+                }
+                let hadTrigger = (matched != nil || (relX != nil && relY != nil))
+                var sheetDetected = hasOpenFileSheet()
+                if hadTrigger {
+                    var trigClicked = false
+                    if let m = matched, getMatchedActions().contains("AXPress") {
+                        if let rx = relX, let ry = relY {
+                            let absVis = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
+                            VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: matched), effect: .leftClick)
+                        }
+                        trigClicked = (AXUIElementPerformAction(m.element, "AXPress" as CFString) == .success)
+                    }
+                    if !trigClicked, let rx = relX, let ry = relY {
+                        if !acquireBatchFocus() {
+                            return (false, "yielded_user_active")
+                        }
                         let absVis = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
                         VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: matched), effect: .leftClick)
+                        if skyLightBackgroundClick(winInfo: winInfo, relPoint: CGPoint(x: rx, y: ry), manageFocus: false, sendPrimer: !windowPrimed) {
+                            windowPrimed = true
+                            trigClicked = true
+                        }
                     }
-                    trigClicked = (AXUIElementPerformAction(m.element, "AXPress" as CFString) == .success)
-                }
-                if !trigClicked, let rx = relX, let ry = relY {
-                    if !acquireBatchFocus() {
-                        if !appendStepLog(["type": "select_file", "path": absPath, "ok": false, "tier": "yielded_user_active"], stepIndex: stepIdx) { break }
-                        continue
-                    }
-                    let absVis = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
-                    VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: matched), effect: .leftClick)
-                    if skyLightBackgroundClick(winInfo: winInfo, relPoint: CGPoint(x: rx, y: ry), manageFocus: false, sendPrimer: !windowPrimed) {
-                        windowPrimed = true
-                        trigClicked = true
-                    }
-                }
-                let sheetDeadline = Date().addingTimeInterval(2.5)
-                usleep(280_000)
-                while Date() < sheetDeadline {
-                    if hasOpenFileSheet() {
-                        sheetDetected = true
-                        break
-                    }
-                    usleep(90_000)
-                }
-                if !sheetDetected {
-                    releaseSamePidMicroLeaseIfNeeded()
-                    if !appendStepLog(["type": "select_file", "path": absPath, "ok": false, "tier": "dialog_not_opened"], stepIndex: stepIdx) { break }
-                    continue
-                }
-            }
-
-            releaseBatchFocus()
-            var dialogClosedAfter = !sheetDetected
-            let res = runTier4ForegroundAssist(winInfo: winInfo) {
-                guard postKeyChordBackground(winInfo: winInfo, spec: "cmd+shift+g", globalHID: true, manageFocus: false) else {
-                    return false
-                }
-                usleep(320_000)
-                _ = postKeyChordBackground(winInfo: winInfo, spec: "cmd+a", globalHID: true, manageFocus: false)
-                usleep(40_000)
-                _ = postKeyChordBackground(winInfo: winInfo, spec: "delete", globalHID: true, manageFocus: false)
-                usleep(40_000)
-                guard postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: absPath, globalHID: true, chunkUnits: 16, interChunkUs: 3_000) else {
-                    return false
-                }
-                usleep(180_000)
-                guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
-                    return false
-                }
-                usleep(480_000)
-                guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
-                    return false
-                }
-                if sheetDetected {
-                    let closeDeadline = Date().addingTimeInterval(1.4)
-                    var retriedConfirm = false
-                    let retryAt = Date().addingTimeInterval(0.55)
-                    while Date() < closeDeadline {
-                        usleep(90_000)
-                        if !hasOpenFileSheet() {
-                            dialogClosedAfter = true
+                    let sheetDeadline = Date().addingTimeInterval(2.5)
+                    usleep(280_000)
+                    while Date() < sheetDeadline {
+                        if hasOpenFileSheet() {
+                            sheetDetected = true
                             break
                         }
-                        if !retriedConfirm && Date() >= retryAt {
-                            retriedConfirm = true
-                            _ = postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false)
-                        }
+                        usleep(90_000)
                     }
-                } else {
-                    usleep(320_000)
+                    if !sheetDetected {
+                        return (false, "dialog_not_opened")
+                    }
                 }
-                return true
-            }
-            let sfOk = res.ok && (!sheetDetected || dialogClosedAfter)
-            let sfTier: String
-            if res.userActiveAborted {
-                sfTier = "aborted_user_active"
-            } else if !res.ok {
-                sfTier = "tier4_select_file_failed"
-            } else if sheetDetected && !dialogClosedAfter {
-                sfTier = "select_file_dialog_still_open"
-            } else {
-                sfTier = sheetDetected ? "tier4_select_file_verified" : "tier4_select_file"
-            }
-            if sfOk { cacheDirty = true }
-            if !appendStepLog(["type": "select_file", "path": absPath, "ok": sfOk, "tier": sfTier], stepIndex: stepIdx) { break }
+
+                releaseBatchFocus()
+                var dialogClosedAfter = !sheetDetected
+                let res = runTier4ForegroundAssist(winInfo: winInfo, acquireLocks: false) {
+                    guard postKeyChordBackground(winInfo: winInfo, spec: "cmd+shift+g", globalHID: true, manageFocus: false) else {
+                        return false
+                    }
+                    usleep(320_000)
+                    _ = postKeyChordBackground(winInfo: winInfo, spec: "cmd+a", globalHID: true, manageFocus: false)
+                    usleep(40_000)
+                    _ = postKeyChordBackground(winInfo: winInfo, spec: "delete", globalHID: true, manageFocus: false)
+                    usleep(40_000)
+                    guard postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: absPath, globalHID: true, chunkUnits: 16, interChunkUs: 3_000) else {
+                        return false
+                    }
+                    usleep(180_000)
+                    guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
+                        return false
+                    }
+                    usleep(480_000)
+                    guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
+                        return false
+                    }
+                    if sheetDetected {
+                        let closeDeadline = Date().addingTimeInterval(1.4)
+                        var retriedConfirm = false
+                        let retryAt = Date().addingTimeInterval(0.55)
+                        while Date() < closeDeadline {
+                            usleep(90_000)
+                            if !hasOpenFileSheet() {
+                                dialogClosedAfter = true
+                                break
+                            }
+                            if !retriedConfirm && Date() >= retryAt {
+                                retriedConfirm = true
+                                _ = postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false)
+                            }
+                        }
+                    } else {
+                        usleep(320_000)
+                    }
+                    return true
+                }
+                let sfOk = res.ok && (!sheetDetected || dialogClosedAfter)
+                let sfTier: String
+                if res.lockTimedOut {
+                    sfTier = "hid_lock_timeout"
+                } else if res.userActiveAborted {
+                    sfTier = "aborted_user_active"
+                } else if !res.ok {
+                    sfTier = "tier4_select_file_failed"
+                } else if sheetDetected && !dialogClosedAfter {
+                    sfTier = "select_file_dialog_still_open"
+                } else {
+                    sfTier = sheetDetected ? "tier4_select_file_verified" : "tier4_select_file"
+                }
+                return (sfOk, sfTier)
+            }()
+            if sfOutcome.ok { cacheDirty = true }
+            if !appendStepLog(["type": "select_file", "path": absPath, "ok": sfOutcome.ok, "tier": sfOutcome.tier], stepIndex: stepIdx) { break }
             continue
         }
 
@@ -5496,11 +6033,12 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             VirtualCursorOverlay.shared.moveAndPerform(to: absPt, winInfo: winInfo, targetRect: absRect(for: matched), effect: .move)
             if explicitFG && allowActivate {
                 releaseBatchFocus()
+                releasePIDLock()
                 let fgRes = runTier4ForegroundAssist(winInfo: winInfo) {
                     CGWarpMouseCursorPosition(absPt)
                     return postMouseEventHID(type: .mouseMoved, button: .left, absPoint: absPt)
                 }
-                let tier = fgRes.userActiveAborted ? "aborted_user_active" : "tier4_foreground_hover"
+                let tier = fgRes.lockTimedOut ? "hid_lock_timeout" : (fgRes.userActiveAborted ? "aborted_user_active" : "tier4_foreground_hover")
                 if !appendStepLog(["type": kind, "ok": fgRes.ok, "tier": tier], stepIndex: stepIdx) { break }
             } else {
                 let res = skyLightBackgroundHover(winInfo: winInfo, relPoint: CGPoint(x: rx, y: ry), matchedElem: matched?.element)
@@ -5656,6 +6194,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                             usleep(85_000)
                             if let ah = CaptureManager.shared.quickRoiSignature(windowID: winInfo.windowID, expectedSize: winInfo.bounds.size), ah == bh {
                                 releaseBatchFocus()
+                                releasePIDLock()
                                 let absPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
                                 let spec = mouseButtonParams(buttonStr)
                                 let pairs = (doubleClick && spec.btn == .left) ? 2 : 1
@@ -5670,7 +6209,10 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                                     }
                                     return true
                                 }
-                                if res.userActiveAborted {
+                                if res.lockTimedOut {
+                                    tier = "hid_lock_timeout"
+                                    ok = false
+                                } else if res.userActiveAborted {
                                     tier = "aborted_user_active"
                                     ok = false
                                 } else if res.ok {
@@ -5684,6 +6226,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             } else if explicitFG && allowActivate, let rx = relX, let ry = relY {
                 showClickCursor()
                 releaseBatchFocus()
+                releasePIDLock()
                 let absPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
                 let spec = mouseButtonParams(buttonStr)
                 let pairs = (doubleClick && spec.btn == .left) ? 2 : 1
@@ -5699,7 +6242,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                     return true
                 }
                 ok = res.ok
-                tier = res.userActiveAborted ? "aborted_user_active" : "tier4_foreground"
+                tier = res.lockTimedOut ? "hid_lock_timeout" : (res.userActiveAborted ? "aborted_user_active" : "tier4_foreground")
             }
 
             releaseSamePidMicroLeaseIfNeeded()
@@ -5741,6 +6284,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                     VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: typeTargetBox, effect: .leftClick, fastInBatch: true)
                 }
                 releaseBatchFocus()
+                releasePIDLock()
                 let res = runTier4ForegroundAssist(winInfo: winInfo) {
                     if let rx = relX, let ry = relY {
                         let absPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
@@ -5764,7 +6308,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                     return typed
                 }
                 ok = res.ok
-                tier = res.userActiveAborted ? "aborted_user_active" : "tier4_foreground_type"
+                tier = res.lockTimedOut ? "hid_lock_timeout" : (res.userActiveAborted ? "aborted_user_active" : "tier4_foreground_type")
                 if ok { stepDetail = nil }
             }
 
@@ -6066,6 +6610,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             if explicitFG && allowActivate {
                 VirtualCursorOverlay.shared.moveAndPerform(to: absPt, winInfo: winInfo, targetRect: nil, effect: .scroll(dx: dx, dy: dy))
                 releaseBatchFocus()
+                releasePIDLock()
                 let res = runTier4ForegroundAssist(winInfo: winInfo) {
                     CGWarpMouseCursorPosition(absPt)
                     guard let src = CGEventSource(stateID: .hidSystemState),
@@ -6078,7 +6623,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                     return true
                 }
                 ok = res.ok
-                tier = res.userActiveAborted ? "aborted_user_active" : "tier4_foreground_scroll"
+                tier = res.lockTimedOut ? "hid_lock_timeout" : (res.userActiveAborted ? "aborted_user_active" : "tier4_foreground_scroll")
             } else if performAXRevealScroll(winInfo: winInfo, absPt: absPt, matched: matched, dyLines: Int(dy), dxLines: Int(dx)) {
                 VirtualCursorOverlay.shared.moveAndPerform(to: absPt, winInfo: winInfo, targetRect: nil, effect: .scroll(dx: dx, dy: dy))
                 ok = true
@@ -6188,10 +6733,10 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             let p0 = CGPoint(x: winInfo.bounds.origin.x + pointsRel[0].x, y: winInfo.bounds.origin.y + pointsRel[0].y)
             let p1 = CGPoint(x: winInfo.bounds.origin.x + pointsRel[pointsRel.count - 1].x, y: winInfo.bounds.origin.y + pointsRel[pointsRel.count - 1].y)
 
-            func runForegroundStroke() -> (ok: Bool, aborted: Bool) {
+            func runForegroundStroke() -> (ok: Bool, aborted: Bool, lockTimedOut: Bool) {
                 let spec = mouseButtonParams(buttonStr)
                 let samplesRel = buildStrokeSamples(points: pointsRel, stepsPerSegment: stepsPerSeg, linear: useLinear)
-                guard !samplesRel.isEmpty else { return (false, false) }
+                guard !samplesRel.isEmpty else { return (false, false, false) }
                 let isMulti = pointsRel.count > 2 || samplesRel.count > 20
                 let stepDelayUs: useconds_t = isMulti ? 6_000 : 12_000
                 var userMovedAbort = false
@@ -6219,7 +6764,7 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                     }
                     return postMouseEventHID(type: spec.up, button: spec.btn, absPoint: p1, clickState: 1, flags: modifiers)
                 }
-                return (res.ok, res.userActiveAborted || userMovedAbort)
+                return (res.ok, res.userActiveAborted || userMovedAbort, res.lockTimedOut)
             }
 
             var ok = false
@@ -6227,9 +6772,10 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
             if explicitFG && allowActivate {
                 VirtualCursorOverlay.shared.moveAndPerform(to: p0, winInfo: winInfo, targetRect: nil, effect: .dragStart)
                 releaseBatchFocus()
+                releasePIDLock()
                 let res = runForegroundStroke()
                 ok = res.ok
-                dragTier = res.aborted ? "aborted_user_active" : "tier4_foreground_drag"
+                dragTier = res.lockTimedOut ? "hid_lock_timeout" : (res.aborted ? "aborted_user_active" : "tier4_foreground_drag")
                 VirtualCursorOverlay.shared.dragEnd(at: p1, winInfo: winInfo)
             } else if !acquireBatchFocus() {
                 ok = false
@@ -6264,8 +6810,12 @@ private func executeBatchActions(winInfo: WinInfo, actions: [[String: Any]], all
                     }
                     if shouldEscalate {
                         releaseBatchFocus()
+                        releasePIDLock()
                         let fgRes = runForegroundStroke()
-                        if fgRes.aborted {
+                        if fgRes.lockTimedOut {
+                            ok = false
+                            dragTier = "hid_lock_timeout"
+                        } else if fgRes.aborted {
                             ok = false
                             dragTier = "aborted_user_active"
                         } else if fgRes.ok {
@@ -6375,7 +6925,49 @@ private func makeToolTextContent(_ text: String, isError: Bool = false) -> [Stri
     ]
 }
 
-private func openDedicatedBrowserWindow(appHint: String?, urlStr: String?) -> Int? {
+private func cgDisplayBoundsContaining(_ pt: CGPoint) -> CGRect {
+    var count: UInt32 = 0
+    if CGGetOnlineDisplayList(0, nil, &count) == .success && count > 0 {
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        if CGGetOnlineDisplayList(count, &ids, &count) == .success {
+            for i in 0..<Int(count) {
+                let r = CGDisplayBounds(ids[i])
+                if r.contains(pt) {
+                    return r
+                }
+            }
+        }
+    }
+    return CGDisplayBounds(CGMainDisplayID())
+}
+
+private func cascadeBrowserWindowIfNeeded(newWin: WinInfo, siblingCount: Int) {
+    guard siblingCount > 0, AXIsProcessTrusted() else { return }
+    let step = min(4, max(1, siblingCount))
+    let dx = CGFloat(step * 48)
+    let dy = CGFloat(step * 36)
+    let screenCG = cgDisplayBoundsContaining(newWin.bounds.origin)
+    let maxX = screenCG.maxX - min(newWin.bounds.width, screenCG.width)
+    let maxY = screenCG.maxY - min(newWin.bounds.height, screenCG.height)
+    let targetX = max(screenCG.minX, min(maxX, newWin.bounds.origin.x + dx))
+    let targetY = max(screenCG.minY + 28.0, min(maxY, newWin.bounds.origin.y + dy))
+    guard hypot(targetX - newWin.bounds.origin.x, targetY - newWin.bounds.origin.y) >= 8.0 else { return }
+    let appElem = AXUIElementCreateApplication(newWin.pid)
+    AXUIElementSetMessagingTimeout(appElem, 0.35)
+    guard let axWin = pickTargetAXWindow(appElem: appElem, winInfo: newWin) else { return }
+    var pt = CGPoint(x: targetX, y: targetY)
+    if let axPt = AXValueCreate(.cgPoint, &pt) {
+        _ = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, axPt)
+    }
+}
+
+private func openDedicatedBrowserWindow(appHint: String?, urlStr: String?, agentID: String? = nil) -> Int? {
+    // Strict lock order: Level 1 HIDLock -> Level 2 PIDLock (if browser PID already running)
+    guard let hidLock = ConcurrencyCoordinator.shared.acquireHIDLock(timeoutSec: 15.0) else {
+        return nil
+    }
+    defer { hidLock.unlock() }
+
     let beforeWins = listDesktopWindows(includeOffscreen: false)
     let beforeWIDs = Set(beforeWins.map { $0.windowID })
     let origFrontPID = SkyLightBridge.shared.liveFrontmostPID()
@@ -6393,6 +6985,15 @@ private func openDedicatedBrowserWindow(appHint: String?, urlStr: String?) -> In
     let cleanURL = (urlStr?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "about:blank"
     let lowerApp = resolvedApp.lowercased()
     let targetExistingPID = beforeWins.first(where: { $0.appName.lowercased() == lowerApp || lowerApp.contains($0.appName.lowercased()) })?.pid
+
+    var pidLock: FileLockHandle? = nil
+    if let tPID = targetExistingPID {
+        pidLock = ConcurrencyCoordinator.shared.acquirePIDLock(pid: tPID, timeoutSec: 15.0)
+        if pidLock == nil {
+            return nil
+        }
+    }
+    defer { pidLock?.unlock() }
 
     var beganLeaseForPID: Int32? = nil
     if let fPID = origFrontPID, let tPID = targetExistingPID, fPID != tPID {
@@ -6444,6 +7045,19 @@ private func openDedicatedBrowserWindow(appHint: String?, urlStr: String?) -> In
         }
     }
 
+    if let nw = newWin {
+        _ = ConcurrencyCoordinator.shared.claimOrRefreshLease(
+            windowID: nw.windowID,
+            appPID: nw.pid,
+            agentID: agentID,
+            requireOwnership: false
+        )
+        let activeSiblings = ConcurrencyCoordinator.shared.activeLeasedWindows(forAppPID: nw.pid, excludingWindowID: nw.windowID)
+        if !activeSiblings.isEmpty {
+            cascadeBrowserWindowIfNeeded(newWin: nw, siblingCount: activeSiblings.count)
+        }
+    }
+
     if let fPID = origFrontPID {
         if let nw = newWin, nw.pid == fPID, let prevKey = origFrontKeyWID, prevKey != UInt32(nw.windowID) {
             usleep(25_000)
@@ -6459,6 +7073,7 @@ private func openDedicatedBrowserWindow(appHint: String?, urlStr: String?) -> In
 
 private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] {
     let t0 = DispatchTime.now().uptimeNanoseconds
+    let agentID = ConcurrencyCoordinator.sanitizeAgentID(args["agent_id"] as? String)
 
     switch name {
     case "cua_windows":
@@ -6467,7 +7082,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let urlArg = (args["open_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         var spawnedWID: Int? = nil
         if openNewWindow && ((appPathArg != nil && !appPathArg!.isEmpty) || (urlArg != nil && !urlArg!.isEmpty)) {
-            spawnedWID = openDedicatedBrowserWindow(appHint: appPathArg, urlStr: urlArg)
+            spawnedWID = openDedicatedBrowserWindow(appHint: appPathArg, urlStr: urlArg, agentID: agentID)
         } else if let appPath = appPathArg, !appPath.isEmpty {
             let origFront = SkyLightBridge.shared.liveFrontmostPID()
             let p = Process()
@@ -6498,6 +7113,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
             }
         }
         let wins = listDesktopWindows(includeOffscreen: false)
+        let leaseOwners = ConcurrencyCoordinator.shared.allLeaseOwners()
         let frontPID = SkyLightBridge.shared.liveFrontmostPID() ?? 0
         let frontKeyWID: Int? = {
             guard frontPID > 0 else { return nil }
@@ -6507,7 +7123,8 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let lines = wins.map { w in
             let isFocusedWin = (frontKeyWID != nil) ? (w.windowID == frontKeyWID) : (w.pid == frontPID)
             let fTag = isFocusedWin ? " FOCUSED" : ""
-            return "wid=\(w.windowID) pid=\(w.pid) app=\"\(w.appName)\" title=\"\(String(w.title.prefix(64)))\" rect=(\(Int(w.bounds.minX)),\(Int(w.bounds.minY)) \(Int(w.bounds.width))x\(Int(w.bounds.height)))\(fTag)"
+            let oTag = leaseOwners[w.windowID].map { " owner=\($0)" } ?? ""
+            return "wid=\(w.windowID) pid=\(w.pid) app=\"\(w.appName)\" title=\"\(String(w.title.prefix(64)))\" rect=(\(Int(w.bounds.minX)),\(Int(w.bounds.minY)) \(Int(w.bounds.width))x\(Int(w.bounds.height)))\(fTag)\(oTag)"
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
         let spawnedTag = spawnedWID.map { " new_window_id=\($0)" } ?? ""
@@ -6521,6 +7138,12 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         guard let winInfo = findWindow(wid) else {
             return makeToolTextContent("Window \(wid) not found", isError: true)
         }
+        _ = ConcurrencyCoordinator.shared.claimOrRefreshLease(
+            windowID: wid,
+            appPID: winInfo.pid,
+            agentID: agentID,
+            requireOwnership: false
+        )
         let wantAX = args["ax"] as? Bool ?? true
         let wantImg = args["image"] as? Bool ?? true
         let maxEdge = max(384, min(1920, (args["max_edge"] as? NSNumber)?.intValue ?? 1280))
@@ -6640,7 +7263,14 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let prevEntries = AXCache.shared.getEntries(windowID: wid)
         let prevTitle = AXCache.shared.getLastTitle(windowID: wid)
 
-        let (logs, captures, axFresh, hadCanvasDraw) = executeBatchActions(winInfo: winInfo, actions: actions, allowActivate: allowActivate, maxEdge: maxEdge, stopOnError: stopOnError)
+        let (logs, captures, axFresh, hadCanvasDraw) = executeBatchActions(
+            winInfo: winInfo,
+            actions: actions,
+            allowActivate: allowActivate,
+            maxEdge: maxEdge,
+            stopOnError: stopOnError,
+            agentID: agentID
+        )
         let verifiedTiers: Set<String> = [
             "tier3_skylight_type_verified", "tier1_ax_set_value", "tier1_ax_set_value_async",
             "already_selected", "tier1_select_verified", "tier3_select_verified", "ax_poll", "timer"
@@ -6656,8 +7286,11 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         } else {
             settleMs = defaultSettleMs
         }
-        let isTabSwitchedGuard = (logs.first?["tier"] as? String) == "user_switched_tab"
-        if settleMs > 0 && !isTabSwitchedGuard {
+        let firstTier = (logs.first?["tier"] as? String) ?? ""
+        let isTabSwitchedGuard = (firstTier == "user_switched_tab")
+        let isOwnershipBlocked = (firstTier == "window_owned_by_other_agent")
+        let skipPostObserve = isTabSwitchedGuard || isOwnershipBlocked
+        if settleMs > 0 && !skipPostObserve {
             usleep(useconds_t(settleMs) * 1000)
         }
 
@@ -6668,7 +7301,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
             return normalizeWindowTitleForTabMatch(pt) == normalizeWindowTitleForTabMatch(liveAfterTitleGuess)
         }()
         let entries: [AXElemEntry]
-        if observeAfter && !isTabSwitchedGuard {
+        if observeAfter && !skipPostObserve {
             if settleMs == 0 && axFresh {
                 let cached = AXCache.shared.getEntries(windowID: wid)
                 entries = cached.isEmpty ? walkAndCacheAX(winInfo: winAfter, preserveIDs: preserveOnWalk) : cached
@@ -6678,15 +7311,15 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         } else {
             entries = []
         }
-        let headerTitle = ((observeAfter && !isTabSwitchedGuard) ? AXCache.shared.getLastWalkedTitle(windowID: wid) : nil) ?? (!winAfter.title.isEmpty ? winAfter.title : nil) ?? freshAXWindowTitle(winInfo: winAfter) ?? winAfter.title
+        let headerTitle = ((observeAfter && !skipPostObserve) ? AXCache.shared.getLastWalkedTitle(windowID: wid) : nil) ?? (!winAfter.title.isEmpty ? winAfter.title : nil) ?? freshAXWindowTitle(winInfo: winAfter) ?? winAfter.title
         let shortTitle = String(headerTitle.prefix(64))
         var coordSpace = computeCoordSpace(winBounds: winAfter.bounds, maxEdge: maxEdge)
-        let nonVisualFailTiers: Set<String> = ["target_not_found", "missing_query", "missing_option", "missing_path", "file_not_found", "invalid_points", "unknown_key", "skipped_after_failure", "user_switched_tab", "yielded_user_active", "aborted_user_active"]
+        let nonVisualFailTiers: Set<String> = ["target_not_found", "missing_query", "missing_option", "missing_path", "file_not_found", "invalid_points", "unknown_key", "skipped_after_failure", "user_switched_tab", "yielded_user_active", "aborted_user_active", "window_owned_by_other_agent", "pid_lock_timeout", "hid_lock_timeout"]
         let anyFailed = logs.contains { ($0["ok"] as? Bool) == false }
         let hasVisualFailure = logs.contains {
             (($0["ok"] as? Bool) == false) && !nonVisualFailTiers.contains(($0["tier"] as? String) ?? "")
         }
-        let canDiff = observeAfter && !isTabSwitchedGuard && ((axMode == "diff") || (axMode == "auto" && !prevEntries.isEmpty && prevTitle == shortTitle && !anyFailed))
+        let canDiff = observeAfter && !skipPostObserve && ((axMode == "diff") || (axMode == "auto" && !prevEntries.isEmpty && prevTitle == shortTitle && !anyFailed))
         let diffTextOpt: String? = canDiff ? formatAXDiff(prev: prevEntries, curr: entries, winBounds: winAfter.bounds, coordSpace: coordSpace) : nil
         let axDiffUnchanged = (diffTextOpt != nil && diffTextOpt!.contains("(no DOM changes)"))
         let visualMutatingKinds: Set<String> = ["click", "select", "key", "scroll", "drag", "stroke", "path", "ax_action", "hover", "select_file"]
@@ -6695,7 +7328,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         }
         let zeroContentEntries = entries.isEmpty || (entries.allSatisfy({ $0.isTab }) && prevEntries.contains(where: { !$0.isTab }))
 
-        let needImage = observeAfter && !isTabSwitchedGuard && (imagePolicy == "always" || (imagePolicy == "auto" && (entries.count < 3 || zeroContentEntries || hasVisualFailure || hadCanvasDraw)))
+        let needImage = observeAfter && !skipPostObserve && (imagePolicy == "always" || (imagePolicy == "auto" && (entries.count < 3 || zeroContentEntries || hasVisualFailure || hadCanvasDraw)))
 
         var content: [[String: Any]] = []
         var imgInfo = "image=omitted"
@@ -6715,7 +7348,7 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
                     "mimeType": "image/jpeg"
                 ])
             }
-        } else if observeAfter && !isTabSwitchedGuard && imagePolicy == "auto" && axDiffUnchanged && hadMutatingStep {
+        } else if observeAfter && !skipPostObserve && imagePolicy == "auto" && axDiffUnchanged && hadMutatingStep {
             // Defense-in-depth: hash prepared coordSpace sRGB image (identical pipeline to cua_observe) to prevent Retina false positives
             if let (rawCG, srcKind) = CaptureManager.shared.captureCGImage(windowID: winAfter.windowID, maxEdge: maxEdge, preferCachedMaxAgeMs: 0.0, expectedSize: winAfter.bounds.size) {
                 let prepared = prepareCGImage(rawCG, maxEdge: maxEdge, exactTargetSize: coordSpace)
@@ -6748,11 +7381,11 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         } else if !captures.isEmpty {
             collageInfo = " captures=\(captures.count)"
         }
-        if observeAfter && !isTabSwitchedGuard {
+        if observeAfter && !skipPostObserve {
             AXCache.shared.setCoordSpace(windowID: wid, size: coordSpace)
             AXCache.shared.setLastTitle(windowID: wid, title: shortTitle)
         }
-        if !isTabSwitchedGuard {
+        if !skipPostObserve {
             VirtualCursorOverlay.shared.syncWindowTitle(windowID: wid, title: headerTitle)
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
@@ -6768,7 +7401,10 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         if actFlatFrame {
             textOut += "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame (likely browser renderer crash or unloaded tab). Avoid repeating the same failing sequence more than twice; reload once or switch browsers."
         }
-        if isTabSwitchedGuard {
+        if isOwnershipBlocked {
+            let ownerDetail = (logs.first?["detail"] as? String) ?? "owner=other"
+            textOut += "\n--- WINDOW LEASE CONFLICT ---\nWindow \(wid) is actively leased by another agent (\(ownerDetail)). Open your own dedicated window via cua_windows(new_window: true, agent_id: ...) or pass the matching agent_id."
+        } else if isTabSwitchedGuard {
             let expectedTab = prevTitle ?? ""
             textOut += "\n--- TAB GUARD ---\nActive browser tab changed from \"\(expectedTab)\" to \"\(shortTitle)\". Yielded without sending input; re-observe or open a dedicated browser window (new_window: true)."
         } else if observeAfter {
@@ -6783,10 +7419,46 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
 
     case "cua_close_stream":
         let wid = (args["window_id"] as? NSNumber)?.intValue
-        CaptureManager.shared.closeStream(windowID: wid)
-        AXCache.shared.clear(windowID: wid)
-        VirtualCursorOverlay.shared.hideNow(windowID: wid)
-        return makeToolTextContent("closed window_id=\(wid.map(String.init) ?? "ALL")")
+        let forceClose = args["force"] as? Bool ?? false
+        if let targetWID = wid {
+            CaptureManager.shared.closeStream(windowID: targetWID)
+            AXCache.shared.clear(windowID: targetWID)
+            VirtualCursorOverlay.shared.hideNow(windowID: targetWID)
+            ConcurrencyCoordinator.shared.releaseLease(windowID: targetWID)
+            return makeToolTextContent("closed window_id=\(targetWID)")
+        }
+        if let aid = agentID, !forceClose {
+            let owned = ConcurrencyCoordinator.shared.releaseLeases(forAgentID: aid)
+            for w in owned {
+                CaptureManager.shared.closeStream(windowID: w)
+                AXCache.shared.clear(windowID: w)
+                VirtualCursorOverlay.shared.hideNow(windowID: w)
+            }
+            let listStr = owned.map(String.init).joined(separator: ",")
+            return makeToolTextContent("closed agent_id=\(aid) windows=[\(listStr)]")
+        }
+        if !forceClose {
+            let protected = ConcurrencyCoordinator.shared.protectedWindowIDs(excludingAgentID: nil, recentActivitySec: 30.0)
+            if !protected.isEmpty {
+                let candidates = CaptureManager.shared.activeWindowIDs().union(AXCache.shared.cachedWindowIDs())
+                var closedList: [Int] = []
+                for w in candidates.sorted() where !protected.contains(w) {
+                    CaptureManager.shared.closeStream(windowID: w)
+                    AXCache.shared.clear(windowID: w)
+                    VirtualCursorOverlay.shared.hideNow(windowID: w)
+                    ConcurrencyCoordinator.shared.releaseLease(windowID: w)
+                    closedList.append(w)
+                }
+                let closedStr = closedList.map(String.init).joined(separator: ",")
+                let skippedStr = protected.sorted().map(String.init).joined(separator: ",")
+                return makeToolTextContent("closed window_id=SCOPED closed=[\(closedStr)] skipped_active=[\(skippedStr)]")
+            }
+        }
+        CaptureManager.shared.closeStream(windowID: nil)
+        AXCache.shared.clear(windowID: nil)
+        VirtualCursorOverlay.shared.hideNow(windowID: nil)
+        ConcurrencyCoordinator.shared.clearAllLeases()
+        return makeToolTextContent("closed window_id=ALL")
 
     default:
         return makeToolTextContent("Unknown tool: \(name)", isError: true)
@@ -6796,13 +7468,14 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
 private let mcpToolsSchema: [[String: Any]] = [
     [
         "name": "cua_windows",
-        "description": "List visible desktop windows (window_id, pid, app, title, rect, focus) or open an app/URL without stealing focus.",
+        "description": "List visible desktop windows (window_id, pid, app, title, rect, focus, owner) or open an app/URL without stealing focus.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "open_app": ["type": "string", "description": "Optional app name or path to launch in background (-g)"],
                 "open_url": ["type": "string", "description": "Optional URL to open in background (-g)"],
-                "new_window": ["type": "boolean", "description": "Optional; when true with open_app or open_url, opens a dedicated browser window sharing the active logged-in profile without stealing focus and reports new_window_id"]
+                "new_window": ["type": "boolean", "description": "Optional; when true with open_app or open_url, opens a dedicated browser window sharing the active logged-in profile without stealing focus, auto-cascades away from sibling leased windows, and reports new_window_id"],
+                "agent_id": ["type": "string", "description": "Optional stable caller identifier for multi-agent window lease ownership"]
             ],
             "additionalProperties": false
         ]
@@ -6818,7 +7491,8 @@ private let mcpToolsSchema: [[String: Any]] = [
                 "ax": ["type": "boolean", "description": "Default true"],
                 "max_edge": ["type": "integer", "description": "Longest edge cap in px (default 1280)"],
                 "save_path": ["type": "string", "description": "Optional .png or .jpg path to write captured frame directly without shell scripts"],
-                "crop": ["type": "array", "items": ["type": "integer"], "description": "Optional [x, y, w, h] crop rectangle in coord_space pixels"]
+                "crop": ["type": "array", "items": ["type": "integer"], "description": "Optional [x, y, w, h] crop rectangle in coord_space pixels"],
+                "agent_id": ["type": "string", "description": "Optional stable caller identifier to claim/refresh this window lease"]
             ],
             "required": ["window_id"],
             "additionalProperties": false
@@ -6826,7 +7500,7 @@ private let mcpToolsSchema: [[String: Any]] = [
     ],
     [
         "name": "cua_act",
-        "description": "Execute a batched sequence of background-first actions in unified coord_space (Tier 1 verified AX -> Tier 2 non-web AX hit-test -> Tier 3 SkyLight SLEventPostToPid/SLPSPostEventRecordTo occluded-safe delivery -> Tier 4 HID assist for canvas/games) with floating virtual pointer feedback and post-action AX diff/snapshot. Chain multi-step modal/form flows in one call using wait_text, wait_gone, or wait_change instead of separate turns. Call cua_observe first before acting; never run parallel cua_act calls on the same window.",
+        "description": "Execute a batched sequence of background-first actions in unified coord_space (Tier 1 verified AX -> Tier 2 non-web AX hit-test -> Tier 3 SkyLight SLEventPostToPid/SLPSPostEventRecordTo occluded-safe delivery -> Tier 4 HID assist for canvas/games) with floating virtual pointer feedback and post-action AX diff/snapshot. Chain multi-step modal/form flows in one call using wait_text, wait_gone, or wait_change instead of separate turns. Call cua_observe first before acting; pass agent_id when multiple agents share one browser across dedicated windows.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -6845,7 +7519,8 @@ private let mcpToolsSchema: [[String: Any]] = [
                 "stop_on_error": ["type": "boolean", "description": "Default true; halt remaining batch steps immediately after any failed step"],
                 "settle_ms": ["type": "integer", "description": "Optional post-batch settle delay in ms (default 90, 0 after wait steps)"],
                 "max_edge": ["type": "integer", "description": "Default 1280"],
-                "collage_path": ["type": "string", "description": "Optional .png or .jpg path to stitch all capture actions in this batch into a single <=1536px labeled grid collage natively"]
+                "collage_path": ["type": "string", "description": "Optional .png or .jpg path to stitch all capture actions in this batch into a single <=1536px labeled grid collage natively"],
+                "agent_id": ["type": "string", "description": "Optional stable caller identifier; verifies/refreshes cooperative window lease before mutating"]
             ],
             "required": ["window_id", "actions"],
             "additionalProperties": false
@@ -6853,11 +7528,13 @@ private let mcpToolsSchema: [[String: Any]] = [
     ],
     [
         "name": "cua_close_stream",
-        "description": "Close an active ScreenCaptureKit stream cleanly for one window_id or all windows.",
+        "description": "Close active ScreenCaptureKit stream and release window lease cleanly for one window_id, one agent_id, or unprotected windows.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "window_id": ["type": "integer"]
+                "window_id": ["type": "integer"],
+                "agent_id": ["type": "string", "description": "Optional caller identifier; when window_id is omitted, closes only windows leased by this agent_id"],
+                "force": ["type": "boolean", "description": "Default false; set true to force-close all windows including active leases"]
             ],
             "additionalProperties": false
         ]
@@ -6981,6 +7658,10 @@ private func runMCPServer() {
     var buffer = Data()
     let stdinFD = FileHandle.standardInput.fileDescriptor
     var chunk = [UInt8](repeating: 0, count: 65536)
+    let rpcQueue = OperationQueue()
+    rpcQueue.name = "cua.macos.mcp.rpc"
+    rpcQueue.maxConcurrentOperationCount = 4
+    rpcQueue.qualityOfService = .userInitiated
 
     while true {
         let n = Darwin.read(stdinFD, &chunk, chunk.count)
@@ -6990,9 +7671,17 @@ private func runMCPServer() {
         buffer.append(chunk, count: n)
 
         while let (frame, mode) = consumeNextJSONRPCFrame(from: &buffer) {
-            processJSONRPCMessage(frame, mode: mode)
+            let method = (try? JSONSerialization.jsonObject(with: frame) as? [String: Any])?["method"] as? String
+            if method == "tools/call" {
+                rpcQueue.addOperation {
+                    processJSONRPCMessage(frame, mode: mode)
+                }
+            } else {
+                processJSONRPCMessage(frame, mode: mode)
+            }
         }
     }
+    rpcQueue.waitUntilAllOperationsAreFinished()
     CaptureManager.shared.closeStream()
     exit(0)
 }
@@ -7140,6 +7829,45 @@ struct CUAMacOSMain {
             expect(f1 != nil && String(data: f1!.0, encoding: .utf8) == "{\"jsonrpc\":\"2.0\",\"id\":1}", "framing_leading_ws_newline")
             expect(f2 != nil && f2!.1 == .contentLength && String(data: f2!.0, encoding: .utf8) == body2, "framing_content_type_and_length")
             expect(consumeNextJSONRPCFrame(from: &buf) == nil, "framing_empty_tail")
+
+            // Multi-agent ConcurrencyCoordinator: PID lock exclusion, HID/PID epoch bumps, leases, and protected close
+            let tmpCoordDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cua-unit-coord-\(getpid())-\(DispatchTime.now().uptimeNanoseconds)").path
+            defer { try? FileManager.default.removeItem(atPath: tmpCoordDir) }
+            let coord = ConcurrencyCoordinator(directory: tmpCoordDir)
+            expect(ConcurrencyCoordinator.sanitizeAgentID("  Agent \"One\" \n ") == "Agent__One", "sanitize_agent_id")
+            expect(ConcurrencyCoordinator.sanitizeAgentID("   ") == nil, "sanitize_blank_agent_id")
+
+            let ep0 = coord.currentEpochs(forPID: 4242)
+            let pLock1 = coord.acquirePIDLock(pid: 4242, timeoutSec: 1.0)
+            expect(pLock1 != nil, "pid_lock_acquire")
+            let ep1 = coord.currentEpochs(forPID: 4242)
+            expect(ep1.pid == ep0.pid + 1 && ep1.hid == ep0.hid, "pid_lock_bumps_pid_epoch_only")
+            // Contended PID lock must time out cleanly while held by another handle
+            let pLockContended = coord.acquirePIDLock(pid: 4242, timeoutSec: 0.08)
+            expect(pLockContended == nil, "pid_lock_mutual_exclusion")
+            pLock1?.unlock()
+            let pLockAfter = coord.acquirePIDLock(pid: 4242, timeoutSec: 0.5)
+            expect(pLockAfter != nil, "pid_lock_reacquire_after_unlock")
+            pLockAfter?.unlock()
+
+            let hLock = coord.acquireHIDLock(timeoutSec: 1.0)
+            expect(hLock != nil, "hid_lock_acquire")
+            let ep2 = coord.currentEpochs(forPID: 4242)
+            expect(ep2.hid == ep0.hid + 1, "hid_lock_bumps_hid_epoch")
+            hLock?.unlock()
+
+            let cA = coord.claimOrRefreshLease(windowID: 9001, appPID: 4242, agentID: "agent-a", requireOwnership: true)
+            expect(cA.ok && cA.conflictOwner == nil, "lease_claim_agent_a")
+            let cB = coord.claimOrRefreshLease(windowID: 9001, appPID: 4242, agentID: "agent-b", requireOwnership: true)
+            expect(!cB.ok && cB.conflictOwner == "agent-a", "lease_conflict_agent_b")
+            let cUntagged = coord.claimOrRefreshLease(windowID: 9001, appPID: 4242, agentID: nil, requireOwnership: true)
+            expect(!cUntagged.ok && cUntagged.conflictOwner == "agent-a", "lease_conflict_untagged_writer")
+            let cRead = coord.claimOrRefreshLease(windowID: 9001, appPID: 4242, agentID: "agent-b", requireOwnership: false)
+            expect(cRead.ok && coord.allLeaseOwners()[9001] == "agent-a", "observe_does_not_steal_lease")
+            expect(coord.protectedWindowIDs(excludingAgentID: nil).contains(9001), "protected_window_ids_includes_leased")
+            expect(!coord.protectedWindowIDs(excludingAgentID: "agent-a").contains(9001), "protected_window_ids_excludes_self")
+            let released = coord.releaseLeases(forAgentID: "agent-a")
+            expect(released == [9001] && coord.allLeaseOwners()[9001] == nil, "release_leases_by_agent_id")
 
             let payload: [String: Any] = ["ok": failures.isEmpty, "failures": failures]
             if let d = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]),

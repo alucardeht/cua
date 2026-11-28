@@ -11,6 +11,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,8 @@ from win_capture import (  # noqa: E402
     encode_pil_to_jpeg,
     image_visual_digest,
 )
-from win_input import FocusStealPreventer, open_url_background  # noqa: E402
+from win_coord import ConcurrencyCoordinator  # noqa: E402
+from win_input import FocusStealPreventer, cascade_window_if_overlapping, open_url_background  # noqa: E402
 from win_overlay import WinVirtualCursorOverlay  # noqa: E402
 from win_sendinput import is_live_win32  # noqa: E402
 from win_uia import PersistentUIAWorker, UIAEnablementCache  # noqa: E402
@@ -40,7 +42,7 @@ SERVER_VERSION = "1.0.0"
 MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "cua_windows",
-        "description": "List visible desktop windows (window_id, pid, app, title, rect, focus) or open an app/URL without stealing focus.",
+        "description": "List visible desktop windows (window_id, pid, app, title, rect, focus, owner) or open an app/URL without stealing focus.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -48,7 +50,11 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "open_url": {"type": "string", "description": "Optional URL to open in default browser without stealing focus"},
                 "new_window": {
                     "type": "boolean",
-                    "description": "Optional; when true with open_app or open_url, opens a dedicated browser window sharing the active logged-in profile without stealing focus and reports new_window_id",
+                    "description": "Optional; when true with open_app or open_url, opens a dedicated browser window sharing the active logged-in profile without stealing focus, auto-cascades away from sibling leased windows, and reports new_window_id",
+                },
+                "agent_id": {
+                    "type": "string",
+                    "description": "Optional stable caller identifier for multi-agent window lease ownership",
                 },
             },
             "additionalProperties": False,
@@ -66,6 +72,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "max_edge": {"type": "integer", "description": "Longest edge cap in px (default 1280)"},
                 "save_path": {"type": "string", "description": "Optional .png or .jpg path to write captured frame directly without shell scripts"},
                 "crop": {"type": "array", "items": {"type": "integer"}, "description": "Optional [x, y, w, h] crop rectangle in coord_space pixels"},
+                "agent_id": {"type": "string", "description": "Optional stable caller identifier to claim/refresh this window lease"},
             },
             "required": ["window_id"],
             "additionalProperties": False,
@@ -73,7 +80,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "cua_act",
-        "description": "Execute a batched sequence of background-first actions in unified coord_space (Tier 1 verified UIA -> Tier 3 Win32 HWND/PostMessageW with focus-steal guard -> Tier 4 HID-idle-gated assist) and return post-action elements + conditional screenshot in one turn. Call cua_observe first before acting; never run parallel cua_act calls on the same window.",
+        "description": "Execute a batched sequence of background-first actions in unified coord_space (Tier 1 verified UIA -> Tier 3 Win32 HWND/PostMessageW with focus-steal guard -> Tier 4 HID-idle-gated assist) and return post-action elements + conditional screenshot in one turn. Call cua_observe first before acting; pass agent_id when multiple agents share one browser across dedicated windows.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -110,6 +117,10 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional .png or .jpg path to stitch all capture actions in this batch into a single <=1536px labeled grid collage natively",
                 },
+                "agent_id": {
+                    "type": "string",
+                    "description": "Optional stable caller identifier; verifies/refreshes cooperative window lease before mutating",
+                },
             },
             "required": ["window_id", "actions"],
             "additionalProperties": False,
@@ -117,10 +128,20 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "cua_close_stream",
-        "description": "Release cached element handles and persistent UIA worker state for one window_id or all windows.",
+        "description": "Release cached element handles, persistent UIA worker state, and window lease cleanly for one window_id, one agent_id, or unprotected windows.",
         "inputSchema": {
             "type": "object",
-            "properties": {"window_id": {"type": "integer"}},
+            "properties": {
+                "window_id": {"type": "integer"},
+                "agent_id": {
+                    "type": "string",
+                    "description": "Optional caller identifier; when window_id is omitted, closes only windows leased by this agent_id",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Default false; set true to force-close all windows including active leases",
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -159,12 +180,20 @@ def load_window_cua(script_path: Path | None = None):
 class CuaWindowsServer:
     """Unified 4-tool CUA MCP handler for Windows reusing window_cua.py."""
 
-    def __init__(self, cua_mod: Any = None, uia_worker: PersistentUIAWorker | None = None, overlay: Any = None):
+    def __init__(
+        self,
+        cua_mod: Any = None,
+        uia_worker: PersistentUIAWorker | None = None,
+        overlay: Any = None,
+        coord: ConcurrencyCoordinator | None = None,
+    ):
         self._cua_mod = cua_mod
         self.uia = uia_worker if uia_worker is not None else PersistentUIAWorker()
         self.cache = ElementCache()
         self.uia_enablement = UIAEnablementCache()
-        self.focus_guard = FocusStealPreventer()
+        self.coord = coord if coord is not None else ConcurrencyCoordinator()
+        self.focus_guard = FocusStealPreventer(coordinator=self.coord)
+        self._digest_lock = threading.Lock()
         self._last_visual_digest: dict[int, bytes] = {}
         if overlay is not None:
             self.overlay = overlay
@@ -216,6 +245,7 @@ class CuaWindowsServer:
 
     def handle_tool_call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
+        agent_id = self.coord.sanitize_agent_id(args.get("agent_id"))
 
         if name == "cua_windows":
             open_app = args.get("open_app")
@@ -225,22 +255,59 @@ class CuaWindowsServer:
             has_app = isinstance(open_app, str) and bool(open_app.strip())
             has_url = isinstance(open_url, str) and bool(open_url.strip())
             if new_window and (has_app or has_url):
-                spawned_wid = open_url_background(
-                    self.cua,
-                    url=open_url.strip() if has_url else "about:blank",
-                    app_hint=open_app.strip() if has_app else None,
-                )
+                hid_lock = self.coord.acquire_hid_lock(timeout_s=15.0)
+                pid_lock = None
+                try:
+                    if hid_lock is not None:
+                        pre_wins = self.cua.list_windows()
+                        app_low = open_app.strip().lower() if has_app else ""
+                        target_pid = 0
+                        for pw in pre_wins:
+                            pa = str(pw.get("app") or "").strip().lower()
+                            if app_low and (pa == app_low or app_low in pa):
+                                target_pid = int(pw.get("pid") or 0)
+                                break
+                            if not app_low and pa in {"chrome", "vivaldi", "brave", "firefox", "msedge"}:
+                                target_pid = int(pw.get("pid") or 0)
+                                break
+                        if target_pid > 0:
+                            pid_lock = self.coord.acquire_pid_lock(target_pid, timeout_s=15.0)
+                        if target_pid <= 0 or pid_lock is not None:
+                            spawned_wid = open_url_background(
+                                self.cua,
+                                url=open_url.strip() if has_url else "about:blank",
+                                app_hint=open_app.strip() if has_app else None,
+                            )
+                            if spawned_wid:
+                                post_wins = self.cua.list_windows()
+                                spawned_win = self._find_window(post_wins, spawned_wid)
+                                spawned_pid = int((spawned_win or {}).get("pid") or target_pid or 0)
+                                self.coord.claim_or_refresh_lease(
+                                    spawned_wid, spawned_pid, agent_id, require_ownership=False
+                                )
+                                siblings = self.coord.active_leased_windows(spawned_pid, spawned_wid)
+                                if siblings:
+                                    cascade_window_if_overlapping(spawned_wid, len(siblings))
+                finally:
+                    if pid_lock is not None:
+                        pid_lock.unlock()
+                    if hid_lock is not None:
+                        hid_lock.unlock()
             elif has_app:
                 self.cua.launch_app(open_app.strip(), preserve_focus=True)
             elif has_url:
                 spawned_wid = open_url_background(self.cua, url=open_url.strip())
             windows = self.cua.list_windows()
+            lease_owners = self.coord.all_lease_owners()
             lines = []
             for w in windows:
                 bx, by, bw, bh = w.get("bounds") or [0, 0, 0, 0]
                 f_tag = (" FOCUSED" if w.get("focused") else "") + (" MINIMIZED" if w.get("minimized") else "")
+                wid_int = int(w.get("window_id") or 0)
+                owner = lease_owners.get(wid_int)
+                o_tag = f" owner={owner}" if owner else ""
                 lines.append(
-                    f'wid={w.get("window_id")} pid={w.get("pid", 0)} app="{str(w.get("app") or "")}" title="{str(w.get("title") or "")[:64]}" rect=({bx},{by} {bw}x{bh}){f_tag}'
+                    f'wid={w.get("window_id")} pid={w.get("pid", 0)} app="{str(w.get("app") or "")}" title="{str(w.get("title") or "")[:64]}" rect=({bx},{by} {bw}x{bh}){f_tag}{o_tag}'
                 )
             ms = (time.perf_counter() - t0) * 1000.0
             spawned_tag = f" new_window_id={spawned_wid}" if spawned_wid else ""
@@ -254,6 +321,7 @@ class CuaWindowsServer:
             win_info = self._find_window(self.cua.list_windows(), wid)
             if win_info is None:
                 return {"content": [{"type": "text", "text": f"Window {wid} not found"}], "isError": True}
+            self.coord.claim_or_refresh_lease(wid, int(win_info.get("pid") or 0), agent_id, require_ownership=False)
             want_ax = bool(args.get("ax", True))
             want_img = bool(args.get("image", True))
             max_edge = max(384, min(1920, int(args.get("max_edge") or 1280)))
@@ -296,7 +364,8 @@ class CuaWindowsServer:
                         )
                     if crop_rect is None:
                         coord_space = (iw, ih)
-                        self._last_visual_digest[wid] = visual_digest
+                        with self._digest_lock:
+                            self._last_visual_digest[wid] = visual_digest
                         if want_ax and (not entries or all(e.get("is_tab") for e in entries)):
                             obs_flat_frame = is_flat
                     img_info = f"image={iw}x{ih} jpeg_bytes={len(jpeg_bytes)} src={src_kind}" + (f" saved={saved_path}" if saved_path else "")
@@ -351,17 +420,26 @@ class CuaWindowsServer:
             prev_entries = self.cache.get_entries(wid)
             prev_title = self.cache.get_last_title(wid)
             logs, captures, ax_fresh = execute_batch(
-                self, win_info, actions, allow_activate=allow_activate, max_edge=max_edge, stop_on_error=stop_on_error
+                self,
+                win_info,
+                actions,
+                allow_activate=allow_activate,
+                max_edge=max_edge,
+                stop_on_error=stop_on_error,
+                agent_id=agent_id,
             )
-            is_tab_guard = bool(logs and logs[0].get("tier") == "user_switched_tab")
-            if settle_ms > 0 and not is_tab_guard:
+            first_tier = str((logs[0].get("tier") if logs else "") or "")
+            is_tab_guard = first_tier == "user_switched_tab"
+            is_ownership_blocked = first_tier == "window_owned_by_other_agent"
+            skip_post_observe = is_tab_guard or is_ownership_blocked
+            if settle_ms > 0 and not skip_post_observe:
                 time.sleep(settle_ms / 1000.0)
 
             win_after = self._find_window(self.cua.list_windows(), wid) or win_info
             bx, by, bw, bh = win_after.get("bounds") or [0, 0, 1280, 720]
             title_after = str(win_after.get("title") or "")[:64]
             coord_space = compute_coord_space([bx, by, bw, bh], max_edge)
-            if observe_after and not is_tab_guard:
+            if observe_after and not skip_post_observe:
                 if settle_ms == 0 and ax_fresh:
                     cached_after = self.cache.get_entries(wid)
                     entries = cached_after if cached_after else self._walk_and_cache(win_after, preserve_ids=(prev_title == title_after))
@@ -381,6 +459,9 @@ class CuaWindowsServer:
                 "user_switched_tab",
                 "yielded_user_active",
                 "aborted_user_active",
+                "window_owned_by_other_agent",
+                "pid_lock_timeout",
+                "hid_lock_timeout",
             }
             any_failed = any(not bool(item.get("ok")) for item in logs)
             has_visual_failure = any(
@@ -388,7 +469,7 @@ class CuaWindowsServer:
                 for item in logs
             )
             diff_body: str | None = None
-            if observe_after and not is_tab_guard:
+            if observe_after and not skip_post_observe:
                 if ax_mode == "diff" or (ax_mode == "auto" and prev_entries and prev_title == title_after and not any_failed):
                     diff_body = format_ax_diff(prev_entries, entries, win_size=(bw, bh), coord_space=coord_space)
             ax_diff_unchanged = bool(diff_body is not None and ("(no AX changes)" in diff_body or "(no DOM changes)" in diff_body))
@@ -405,7 +486,7 @@ class CuaWindowsServer:
                 all(e.get("is_tab") for e in entries) and any(not e.get("is_tab") for e in prev_entries)
             )
 
-            need_image = observe_after and not is_tab_guard and (
+            need_image = observe_after and not skip_post_observe and (
                 image_policy == "always"
                 or (image_policy == "auto" and (len(entries) < 3 or zero_content_entries or has_visual_failure or had_canvas_draw))
             )
@@ -420,19 +501,21 @@ class CuaWindowsServer:
                         self.cua, wid, max_edge, target_coord_size=coord_space
                     )
                     coord_space = (iw, ih)
-                    self._last_visual_digest[wid] = visual_digest
+                    with self._digest_lock:
+                        self._last_visual_digest[wid] = visual_digest
                     if zero_content_entries:
                         act_flat_frame = is_flat
                     img_info = f"image={iw}x{ih} src={src_kind}"
                     content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
                 except Exception as exc:
                     img_info = f"image=failed({exc})"
-            elif observe_after and not is_tab_guard and image_policy == "auto" and ax_diff_unchanged and had_mutating_step:
+            elif observe_after and not skip_post_observe and image_policy == "auto" and ax_diff_unchanged and had_mutating_step:
                 try:
                     pil_img = capture_prepared_pil(self.cua, wid, max_edge, target_coord_size=coord_space)
                     cur_digest = image_visual_digest(pil_img)
-                    prev_digest = self._last_visual_digest.get(wid)
-                    self._last_visual_digest[wid] = cur_digest
+                    with self._digest_lock:
+                        prev_digest = self._last_visual_digest.get(wid)
+                        self._last_visual_digest[wid] = cur_digest
                     if prev_digest is not None and cur_digest != prev_digest:
                         jpeg_bytes = encode_pil_to_jpeg(pil_img, quality=72)
                         coord_space = pil_img.size
@@ -455,7 +538,7 @@ class CuaWindowsServer:
             elif captures:
                 collage_info = f" captures={len(captures)}"
 
-            if observe_after and not is_tab_guard:
+            if observe_after and not skip_post_observe:
                 self.cache.set_coord_space(wid, coord_space)
                 self.cache.set_last_title(wid, title_after)
             ms = (time.perf_counter() - t0) * 1000.0
@@ -473,7 +556,13 @@ class CuaWindowsServer:
                     "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame "
                     "(likely browser renderer crash or unloaded tab). Avoid repeating the same failing sequence more than twice; reload once or switch browsers."
                 )
-            if is_tab_guard:
+            if is_ownership_blocked:
+                owner_det = str((logs[0].get("detail") if logs else "") or "owner=other")
+                text_out += (
+                    f"\n--- WINDOW LEASE CONFLICT ---\nWindow {wid} is actively leased by another agent ({owner_det}). "
+                    "Open your own dedicated window via cua_windows(new_window: true, agent_id: ...) or pass the matching agent_id."
+                )
+            elif is_tab_guard:
                 expected_tab = prev_title or ""
                 text_out += (
                     f'\n--- TAB GUARD ---\nActive browser tab changed from "{expected_tab}" to "{title_after}". '
@@ -490,42 +579,103 @@ class CuaWindowsServer:
         if name == "cua_close_stream":
             wid_raw = args.get("window_id")
             wid = int(wid_raw) if wid_raw is not None else None
-            self.cache.clear(wid)
-            self.uia.clear(wid)
-            if wid is None:
+            force_close = bool(args.get("force", False))
+            if wid is not None:
+                self.cache.clear(wid)
+                self.uia.clear(wid)
+                with self._digest_lock:
+                    self._last_visual_digest.pop(wid, None)
+                if self.overlay is not None:
+                    self.overlay.hide_now()
+                self.coord.release_lease(wid)
+                return {"content": [{"type": "text", "text": f"closed window_id={wid}"}], "isError": False}
+
+            if agent_id and not force_close:
+                owned = self.coord.release_leases_for_agent(agent_id)
+                for w in owned:
+                    self.cache.clear(w)
+                    self.uia.clear(w)
+                    with self._digest_lock:
+                        self._last_visual_digest.pop(w, None)
+                if self.overlay is not None and owned:
+                    self.overlay.hide_now()
+                list_str = ",".join(str(w) for w in owned)
+                return {"content": [{"type": "text", "text": f"closed agent_id={agent_id} windows=[{list_str}]"}], "isError": False}
+
+            if not force_close:
+                protected = self.coord.protected_window_ids(excluding_agent_id=None, recent_activity_s=30.0)
+                if protected:
+                    with self._digest_lock:
+                        digest_wids = set(self._last_visual_digest.keys())
+                    candidates = self.cache.cached_window_ids() | digest_wids
+                    closed_list: list[int] = []
+                    for w in sorted(candidates):
+                        if w in protected:
+                            continue
+                        self.cache.clear(w)
+                        self.uia.clear(w)
+                        with self._digest_lock:
+                            self._last_visual_digest.pop(w, None)
+                        self.coord.release_lease(w)
+                        closed_list.append(w)
+                    closed_str = ",".join(str(w) for w in closed_list)
+                    skipped_str = ",".join(str(w) for w in sorted(protected))
+                    return {
+                        "content": [
+                            {"type": "text", "text": f"closed window_id=SCOPED closed=[{closed_str}] skipped_active=[{skipped_str}]"}
+                        ],
+                        "isError": False,
+                    }
+
+            self.cache.clear(None)
+            self.uia.clear(None)
+            with self._digest_lock:
                 self._last_visual_digest.clear()
-            else:
-                self._last_visual_digest.pop(wid, None)
             if self.overlay is not None:
                 self.overlay.hide_now()
-            if wid is None:
-                self.uia_enablement.reset(None)
-                self.focus_guard.disarm()
-                self.uia.close()
-            return {"content": [{"type": "text", "text": f'closed window_id={str(wid) if wid is not None else "ALL"}'}], "isError": False}
+            self.uia_enablement.reset(None)
+            self.focus_guard.disarm()
+            self.uia.close()
+            self.coord.clear_all_leases()
+            return {"content": [{"type": "text", "text": "closed window_id=ALL"}], "isError": False}
 
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
 
     def close(self) -> None:
         self.focus_guard.disarm()
         self.cache.clear(None)
-        self._last_visual_digest.clear()
+        with self._digest_lock:
+            self._last_visual_digest.clear()
         self.uia_enablement.reset(None)
         self.uia.close()
         if self.overlay is not None:
             self.overlay.close()
 
 
-def _write_jsonrpc(out_stream: Any, payload: dict[str, Any], content_length_mode: bool) -> None:
+def _write_jsonrpc(
+    out_stream: Any,
+    payload: dict[str, Any],
+    content_length_mode: bool,
+    write_lock: threading.Lock | None = None,
+) -> None:
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    if content_length_mode:
-        out_stream.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    frame = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw if content_length_mode else raw + b"\n"
+    if write_lock is not None:
+        with write_lock:
+            out_stream.write(frame)
+            out_stream.flush()
     else:
-        out_stream.write(raw + b"\n")
-    out_stream.flush()
+        out_stream.write(frame)
+        out_stream.flush()
 
 
-def _process_rpc_message(server: CuaWindowsServer, msg_bytes: bytes, out_stream: Any, content_length_mode: bool) -> None:
+def _process_rpc_message(
+    server: CuaWindowsServer,
+    msg_bytes: bytes,
+    out_stream: Any,
+    content_length_mode: bool,
+    write_lock: threading.Lock | None = None,
+) -> None:
     try:
         msg = json.loads(msg_bytes.decode("utf-8"))
     except Exception:
@@ -551,11 +701,14 @@ def _process_rpc_message(server: CuaWindowsServer, msg_bytes: bytes, out_stream:
                 },
             },
             content_length_mode,
+            write_lock=write_lock,
         )
     elif method == "ping":
-        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "result": {}}, content_length_mode)
+        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "result": {}}, content_length_mode, write_lock=write_lock)
     elif method == "tools/list":
-        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SCHEMA}}, content_length_mode)
+        _write_jsonrpc(
+            out_stream, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SCHEMA}}, content_length_mode, write_lock=write_lock
+        )
     elif method == "tools/call":
         try:
             tool_name = str(params.get("name") or "")
@@ -563,14 +716,30 @@ def _process_rpc_message(server: CuaWindowsServer, msg_bytes: bytes, out_stream:
             result = server.handle_tool_call(tool_name, tool_args)
         except Exception as exc:
             result = {"content": [{"type": "text", "text": f"Tool error: {exc}"}], "isError": True}
-        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "result": result}, content_length_mode)
+        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "result": result}, content_length_mode, write_lock=write_lock)
     else:
-        _write_jsonrpc(out_stream, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}, content_length_mode)
+        _write_jsonrpc(
+            out_stream,
+            {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}},
+            content_length_mode,
+            write_lock=write_lock,
+        )
+
+
+def _is_tool_call_frame(msg_bytes: bytes) -> bool:
+    try:
+        obj = json.loads(msg_bytes.decode("utf-8"))
+        return isinstance(obj, dict) and obj.get("method") == "tools/call"
+    except Exception:
+        return False
 
 
 def serve_stdio(server: CuaWindowsServer, in_stream: Any = None, out_stream: Any = None) -> None:
     reader = in_stream if in_stream is not None else sys.stdin.buffer
     writer = out_stream if out_stream is not None else sys.stdout.buffer
+    write_lock = threading.Lock()
+    futures: list[Future[None]] = []
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cua-mcp-rpc")
     try:
         while True:
             first_line = reader.readline()
@@ -597,10 +766,24 @@ def serve_stdio(server: CuaWindowsServer, in_stream: Any = None, out_stream: Any
                 body = reader.read(length)
                 if len(body) < length:
                     break
-                _process_rpc_message(server, body, writer, content_length_mode=True)
+                if _is_tool_call_frame(body):
+                    futures = [f for f in futures if not f.done()]
+                    futures.append(pool.submit(_process_rpc_message, server, body, writer, True, write_lock))
+                else:
+                    _process_rpc_message(server, body, writer, content_length_mode=True, write_lock=write_lock)
             else:
-                _process_rpc_message(server, stripped, writer, content_length_mode=False)
+                if _is_tool_call_frame(stripped):
+                    futures = [f for f in futures if not f.done()]
+                    futures.append(pool.submit(_process_rpc_message, server, stripped, writer, False, write_lock))
+                else:
+                    _process_rpc_message(server, stripped, writer, content_length_mode=False, write_lock=write_lock)
     finally:
+        for fut in futures:
+            try:
+                fut.result()
+            except Exception:
+                pass
+        pool.shutdown(wait=True)
         server.close()
 
 

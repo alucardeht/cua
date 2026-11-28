@@ -259,12 +259,92 @@ def execute_batch(
     allow_activate: bool,
     max_edge: int = 1280,
     stop_on_error: bool = True,
+    agent_id: str | None = None,
+) -> tuple[list[dict[str, Any]], list[tuple[Image.Image, str]], bool]:
+    wid = int(win_info["window_id"])
+    pid = int(win_info.get("pid") or 0)
+    non_mutating_kinds = {"wait_ms", "wait_text", "wait_gone", "wait_change", "capture"}
+    first_mutating_kind: str | None = None
+    for raw in actions:
+        if not isinstance(raw, dict):
+            continue
+        k = "click" if isinstance(raw.get("click"), str) else str(raw.get("type") or "").strip().lower()
+        if k and k not in non_mutating_kinds:
+            first_mutating_kind = k
+            break
+
+    coord = getattr(server, "coord", None)
+    if coord is not None:
+        ok_lease, conflict_owner = coord.claim_or_refresh_lease(
+            wid, pid, agent_id, require_ownership=(first_mutating_kind is not None)
+        )
+        if not ok_lease:
+            lease_logs: list[dict[str, Any]] = [
+                {
+                    "type": first_mutating_kind or "act",
+                    "ok": False,
+                    "tier": "window_owned_by_other_agent",
+                    "detail": f"owner={conflict_owner or 'other'}",
+                }
+            ]
+            if stop_on_error and len(actions) > 1:
+                for rem in actions[1:]:
+                    if isinstance(rem, dict) and isinstance(rem.get("click"), str):
+                        rk = "click"
+                    elif isinstance(rem, dict):
+                        rk = str(rem.get("type") or "?").strip().lower() or "?"
+                    else:
+                        rk = "?"
+                    lease_logs.append({"type": rk, "ok": False, "tier": "skipped_after_failure"})
+            return (lease_logs, [], False)
+
+    pid_lock_ref: list[Any] = [None]
+    try:
+        return _execute_batch_impl(
+            server,
+            win_info,
+            actions,
+            allow_activate=allow_activate,
+            max_edge=max_edge,
+            stop_on_error=stop_on_error,
+            pid_lock_ref=pid_lock_ref,
+        )
+    finally:
+        if pid_lock_ref[0] is not None:
+            pid_lock_ref[0].unlock()
+            pid_lock_ref[0] = None
+
+
+def _execute_batch_impl(
+    server: Any,
+    win_info: dict[str, Any],
+    actions: list[dict[str, Any]],
+    allow_activate: bool,
+    max_edge: int,
+    stop_on_error: bool,
+    pid_lock_ref: list[Any],
 ) -> tuple[list[dict[str, Any]], list[tuple[Image.Image, str]], bool]:
     wid = int(win_info["window_id"])
     pid = int(win_info.get("pid") or 0)
     bounds = win_info.get("bounds") or [0, 0, 1280, 720]
     root_x, root_y, win_w, win_h = [int(v) for v in bounds]
     root_origin = (root_x, root_y)
+    coord = getattr(server, "coord", None)
+    non_mutating_kinds = {"wait_ms", "wait_text", "wait_gone", "wait_change", "capture"}
+
+    def _ensure_pid_lock() -> bool:
+        if coord is None or pid_lock_ref[0] is not None:
+            return True
+        handle = coord.acquire_pid_lock(pid, timeout_s=15.0)
+        if handle is None:
+            return False
+        pid_lock_ref[0] = handle
+        return True
+
+    def _release_pid_lock() -> None:
+        if pid_lock_ref[0] is not None:
+            pid_lock_ref[0].unlock()
+            pid_lock_ref[0] = None
 
     prev_entries = server.cache.get_entries(wid)
     prev_tabs = server.cache.get_all_tabs(wid) if hasattr(server.cache, "get_all_tabs") else []
@@ -347,12 +427,15 @@ def execute_batch(
         if kind == "wait_ms":
             ax_fresh = False
             ms = max(10, min(5000, int(step.get("ms") or 200)))
+            if ms > 250:
+                _release_pid_lock()
             time.sleep(ms / 1000.0)
             if not _record({"type": "wait_ms", "ms": ms, "ok": True, "tier": "timer"}, step_idx):
                 break
             continue
 
         if kind in {"wait_text", "wait_gone"}:
+            _release_pid_lock()
             target_q = str(query or step.get("text") or step.get("value") or "").strip()
             if not target_q:
                 if not _record({"type": kind, "query": "", "ok": False, "tier": "missing_query"}, step_idx):
@@ -378,6 +461,7 @@ def execute_batch(
             continue
 
         if kind == "wait_change":
+            _release_pid_lock()
             raw_t = step.get("timeout_ms") if step.get("timeout_ms") is not None else step.get("ms")
             timeout_ms = max(100, min(8000, int(raw_t if raw_t is not None else 2500)))
             base_sig = [(e.get("id"), e.get("role"), e.get("label"), e.get("value"), e.get("selected")) for e in server.cache.get_entries(wid)]
@@ -398,6 +482,23 @@ def execute_batch(
                 break
             continue
 
+        step_explicit_fg = bool(step.get("foreground", False)) and allow_activate
+        if kind not in non_mutating_kinds and kind != "select_file" and not step_explicit_fg:
+            if kind == "key":
+                key_spec_pre = str(step.get("value") or step.get("key") or "")
+                key_ok_pre, key_err_pre = _validate_windows_key_spec(server.cua, key_spec_pre)
+                if not key_ok_pre:
+                    entry = {"type": "key", "key": key_spec_pre, "ok": False, "tier": "unknown_key"}
+                    if key_err_pre:
+                        entry["detail"] = key_err_pre
+                    if not _record(entry, step_idx):
+                        break
+                    continue
+            if not _ensure_pid_lock():
+                if not _record({"type": kind or "?", "ok": False, "tier": "pid_lock_timeout"}, step_idx):
+                    break
+                continue
+
         if kind == "key":
             key_spec = str(step.get("value") or step.get("key") or "")
             explicit_fg = bool(step.get("foreground", False))
@@ -413,19 +514,23 @@ def execute_batch(
             ok = False
             tier = "tier3_win32_key"
             if explicit_fg and allow_activate:
+                _release_pid_lock()
+
                 def _fg_key() -> bool:
                     try:
                         return sendinput_key_chord(server.cua, key_spec, hold_ms=hold_ms)
                     except Exception:
                         return False
 
-                ok, aborted = run_tier4_foreground_assist(server.cua, wid, focus_guard, _fg_key)
-                tier = "aborted_user_active" if aborted else "tier4_foreground"
+                ok, aborted, locked_out = run_tier4_foreground_assist(
+                    server.cua, wid, focus_guard, _fg_key, coordinator=coord, target_pid=pid
+                )
+                tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground")
             elif _same_pid_other_window_yield(server.cua, wid, pid, focus_guard):
                 ok = False
                 tier = "yielded_user_active"
             else:
-                prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
+                prev_fg, start_pos = focus_guard.capture_before(wid, server.cua, target_pid=pid)
                 try:
                     k_payload: dict[str, Any] = {"type": "key", "key": key_spec}
                     if hold_ms > 0:
@@ -490,39 +595,59 @@ def execute_batch(
                 if not _record({"type": "select_file", "path": raw_path, "ok": False, "tier": "file_not_found"}, step_idx):
                     break
                 continue
-            if _same_pid_other_window_yield(server.cua, wid, pid, focus_guard):
-                if not _record({"type": "select_file", "path": str(resolved), "ok": False, "tier": "yielded_user_active"}, step_idx):
+            _release_pid_lock()
+            sf_hid_lock = coord.acquire_hid_lock(timeout_s=15.0) if coord is not None else None
+            if coord is not None and sf_hid_lock is None:
+                if not _record({"type": "select_file", "path": str(resolved), "ok": False, "tier": "hid_lock_timeout"}, step_idx):
                     break
                 continue
-            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
-            if matched is not None or (rx is not None and ry is not None):
-                _notify_overlay(rx, ry, click=True)
-                trig_ok = False
-                if matched is not None and server.uia.is_supported():
-                    trig_ok, _ = server.uia.act(wid, eid=matched["id"], runtime_id=matched.get("runtime_id"), kind="click")
-                if not trig_ok and rx is not None and ry is not None:
-                    try:
-                        server.cua.dispatch_window_action(wid, {"type": "click", "x": int(rx), "y": int(ry), "button": "left", "double": False})
-                        trig_ok = True
-                    except Exception:
-                        trig_ok = False
-                if trig_ok:
-                    time.sleep(0.45)
+            sf_pid_lock = coord.acquire_pid_lock(pid, timeout_s=15.0) if coord is not None else None
+            if coord is not None and sf_pid_lock is None:
+                if sf_hid_lock is not None:
+                    sf_hid_lock.unlock()
+                if not _record({"type": "select_file", "path": str(resolved), "ok": False, "tier": "pid_lock_timeout"}, step_idx):
+                    break
+                continue
+            sf_err_detail: str | None = None
             try:
-                sf_res = server.cua.select_file_in_dialog(wid, str(resolved))
-                if isinstance(sf_res, dict) and sf_res.get("dialog_closed") is False:
-                    sf_ok, sf_tier = False, "select_file_dialog_still_open"
+                if _same_pid_other_window_yield(server.cua, wid, pid, focus_guard):
+                    sf_ok, sf_tier = False, "yielded_user_active"
                 else:
-                    sf_ok, sf_tier = True, "tier1_select_file"
-                    cache_dirty = True
-            except Exception as exc:
-                focus_guard.restore_if_stolen(prev_fg, start_pos, wid, pid, server.cua)
-                sf_ok, sf_tier = False, "select_file_failed"
-                if not _record({"type": "select_file", "path": str(resolved), "ok": False, "tier": sf_tier, "detail": str(exc)[:120]}, step_idx):
-                    break
-                continue
-            focus_guard.restore_if_stolen(prev_fg, start_pos, wid, pid, server.cua)
-            if not _record({"type": "select_file", "path": str(resolved), "ok": sf_ok, "tier": sf_tier}, step_idx):
+                    prev_fg, start_pos = focus_guard.capture_before(wid, server.cua, target_pid=pid)
+                    if matched is not None or (rx is not None and ry is not None):
+                        _notify_overlay(rx, ry, click=True)
+                        trig_ok = False
+                        if matched is not None and server.uia.is_supported():
+                            trig_ok, _ = server.uia.act(wid, eid=matched["id"], runtime_id=matched.get("runtime_id"), kind="click")
+                        if not trig_ok and rx is not None and ry is not None:
+                            try:
+                                server.cua.dispatch_window_action(wid, {"type": "click", "x": int(rx), "y": int(ry), "button": "left", "double": False})
+                                trig_ok = True
+                            except Exception:
+                                trig_ok = False
+                        if trig_ok:
+                            time.sleep(0.45)
+                    try:
+                        sf_res = server.cua.select_file_in_dialog(wid, str(resolved))
+                        if isinstance(sf_res, dict) and sf_res.get("dialog_closed") is False:
+                            sf_ok, sf_tier = False, "select_file_dialog_still_open"
+                        else:
+                            sf_ok, sf_tier = True, "tier1_select_file"
+                            cache_dirty = True
+                    except Exception as exc:
+                        sf_ok, sf_tier = False, "select_file_failed"
+                        sf_err_detail = str(exc)[:120]
+                    finally:
+                        focus_guard.restore_if_stolen(prev_fg, start_pos, wid, pid, server.cua)
+            finally:
+                if sf_pid_lock is not None:
+                    sf_pid_lock.unlock()
+                if sf_hid_lock is not None:
+                    sf_hid_lock.unlock()
+            sf_entry: dict[str, Any] = {"type": "select_file", "path": str(resolved), "ok": sf_ok, "tier": sf_tier}
+            if sf_err_detail:
+                sf_entry["detail"] = sf_err_detail
+            if not _record(sf_entry, step_idx):
                 break
             continue
 
@@ -542,7 +667,7 @@ def execute_batch(
                     break
                 continue
 
-            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
+            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua, target_pid=pid)
             _notify_overlay(rx, ry, click=True)
             opened = False
             if matched is not None and server.uia.is_supported():
@@ -647,7 +772,8 @@ def execute_batch(
             ok = False
             tier = "tier3_win32_hover"
             if explicit_fg and allow_activate:
-                ok, aborted = run_tier4_foreground_assist(
+                _release_pid_lock()
+                ok, aborted, locked_out = run_tier4_foreground_assist(
                     server.cua,
                     wid,
                     focus_guard,
@@ -655,8 +781,10 @@ def execute_batch(
                         getattr(server.cua, "set_cursor_pos", lambda _p: None)((root_x + hx, root_y + hy)) is None
                         and win32_background_hover(server.cua, wid, hx, hy)
                     ),
+                    coordinator=coord,
+                    target_pid=pid,
                 )
-                tier = "aborted_user_active" if aborted else "tier4_foreground_hover"
+                tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground_hover")
             else:
                 try:
                     ok = win32_background_hover(server.cua, wid, hx, hy)
@@ -693,7 +821,7 @@ def execute_batch(
                 tier = "already_selected"
 
             before_title = _fresh_title(server, wid, str(win_info.get("title") or "")) if (not ok and is_toggle_or_tab) else str(win_info.get("title") or "")
-            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
+            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua, target_pid=pid)
             used_fg = False
 
             if not ok and not explicit_fg and not modifiers and matched is not None and button == "left" and not double:
@@ -768,32 +896,57 @@ def execute_batch(
                                 tier = "aborted_user_active"
                             elif modifiers and is_live_win32():
                                 used_fg = True
-                                ok, aborted = run_tier4_foreground_assist(
+                                _release_pid_lock()
+                                ok, aborted, locked_out = run_tier4_foreground_assist(
                                     server.cua,
                                     wid,
                                     focus_guard,
                                     lambda: sendinput_click(root_x + int(rx), root_y + int(ry), button, double, modifiers),
+                                    coordinator=coord,
+                                    target_pid=pid,
                                 )
-                                tier = "aborted_user_active" if aborted else "tier4_foreground"
+                                tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground")
                             else:
                                 cua_step = {"type": "click", "x": int(rx), "y": int(ry), "button": button, "double": double}
-                                try:
-                                    if server.cua._windows_cursor_micro_hop(wid, cua_step):
-                                        ok = True
-                                        tier = "tier4_micro_hop"
-                                except Exception:
-                                    pass
+                                _release_pid_lock()
+                                mh_hid = coord.acquire_hid_lock(timeout_s=15.0) if coord is not None else None
+                                mh_pid = None
+                                if coord is not None and mh_hid is None:
+                                    ok = False
+                                    tier = "hid_lock_timeout"
+                                else:
+                                    try:
+                                        if coord is not None:
+                                            mh_pid = coord.acquire_pid_lock(pid, timeout_s=15.0)
+                                        if coord is not None and mh_pid is None:
+                                            ok = False
+                                            tier = "pid_lock_timeout"
+                                        else:
+                                            try:
+                                                if server.cua._windows_cursor_micro_hop(wid, cua_step):
+                                                    ok = True
+                                                    tier = "tier4_micro_hop"
+                                            except Exception:
+                                                pass
+                                    finally:
+                                        if mh_pid is not None:
+                                            mh_pid.unlock()
+                                        if mh_hid is not None:
+                                            mh_hid.unlock()
 
             elif explicit_fg and allow_activate and rx is not None and ry is not None:
                 _notify_overlay(rx, ry, click=True)
                 used_fg = True
-                ok, aborted = run_tier4_foreground_assist(
+                _release_pid_lock()
+                ok, aborted, locked_out = run_tier4_foreground_assist(
                     server.cua,
                     wid,
                     focus_guard,
                     lambda: sendinput_click(root_x + int(rx), root_y + int(ry), button, double, modifiers),
+                    coordinator=coord,
+                    target_pid=pid,
                 )
-                tier = "aborted_user_active" if aborted else "tier4_foreground"
+                tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground")
 
             if not used_fg and tier not in {"already_selected", "yielded_user_active"}:
                 focus_guard.restore_if_stolen(prev_fg, start_pos, wid, pid, server.cua)
@@ -816,12 +969,13 @@ def execute_batch(
             ok = False
             tier = "none"
             step_detail: str | None = None
-            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
+            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua, target_pid=pid)
             used_fg = False
 
             if explicit_fg and allow_activate:
                 _notify_overlay(rx, ry, click=True)
                 used_fg = True
+                _release_pid_lock()
 
                 def _fg_type() -> bool:
                     if rx is not None and ry is not None:
@@ -838,8 +992,10 @@ def execute_batch(
                         sendinput_key_chord(server.cua, "return")
                     return typed
 
-                ok, aborted = run_tier4_foreground_assist(server.cua, wid, focus_guard, _fg_type)
-                tier = "aborted_user_active" if aborted else "tier4_foreground_type"
+                ok, aborted, locked_out = run_tier4_foreground_assist(
+                    server.cua, wid, focus_guard, _fg_type, coordinator=coord, target_pid=pid
+                )
+                tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground_type")
 
             if not ok and not explicit_fg and not should_append and not (shift_enter_newlines and "\n" in text_val) and matched is not None and server.uia.is_supported():
                 u_res = _uia_act_compat(
@@ -1000,7 +1156,7 @@ def execute_batch(
             _notify_overlay(cx, cy, click=False)
             ok = False
             tier = "tier3_win32_scroll"
-            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
+            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua, target_pid=pid)
             used_fg = False
 
             if not explicit_fg and server.uia.is_supported() and hasattr(server.uia, "scroll"):
@@ -1018,12 +1174,18 @@ def execute_batch(
                     ok = False
             elif explicit_fg and allow_activate:
                 used_fg = True
+                _release_pid_lock()
                 w_dy = lines_to_wheel_delta(dy)
                 w_dx = -lines_to_wheel_delta(dx)
-                ok, aborted = run_tier4_foreground_assist(
-                    server.cua, wid, focus_guard, lambda: sendinput_scroll(root_x + cx, root_y + cy, w_dy, w_dx)
+                ok, aborted, locked_out = run_tier4_foreground_assist(
+                    server.cua,
+                    wid,
+                    focus_guard,
+                    lambda: sendinput_scroll(root_x + cx, root_y + cy, w_dy, w_dx),
+                    coordinator=coord,
+                    target_pid=pid,
                 )
-                tier = "aborted_user_active" if aborted else "tier4_foreground_scroll"
+                tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground_scroll")
 
             if not used_fg:
                 focus_guard.restore_if_stolen(prev_fg, start_pos, wid, pid, server.cua)
@@ -1076,19 +1238,22 @@ def execute_batch(
             is_canvas_stroke = is_visual_canvas or (kind != "drag") or (not used_selector_endpoints)
             ok = False
             tier = "tier3_win32_drag"
-            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua)
+            prev_fg, start_pos = focus_guard.capture_before(wid, server.cua, target_pid=pid)
             used_fg = False
 
             if explicit_fg and allow_activate:
                 _notify_overlay(start_pt[0], start_pt[1], click=True)
                 used_fg = True
-                ok, aborted = run_tier4_foreground_assist(
+                _release_pid_lock()
+                ok, aborted, locked_out = run_tier4_foreground_assist(
                     server.cua,
                     wid,
                     focus_guard,
                     lambda: sendinput_path(points_abs, button, steps_n, modifiers),
+                    coordinator=coord,
+                    target_pid=pid,
                 )
-                tier = "aborted_user_active" if aborted else "tier4_foreground_drag"
+                tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground_drag")
                 _notify_overlay(end_pt[0], end_pt[1], click=False)
             elif _same_pid_other_window_yield(server.cua, wid, pid, focus_guard):
                 ok = False
@@ -1113,13 +1278,16 @@ def execute_batch(
                             tier = "aborted_user_active"
                         elif is_live_win32():
                             used_fg = True
-                            ok, aborted = run_tier4_foreground_assist(
+                            _release_pid_lock()
+                            ok, aborted, locked_out = run_tier4_foreground_assist(
                                 server.cua,
                                 wid,
                                 focus_guard,
                                 lambda: sendinput_path(points_abs, button, steps_n, modifiers),
+                                coordinator=coord,
+                                target_pid=pid,
                             )
-                            tier = "aborted_user_active" if aborted else "tier4_foreground_canvas_drag"
+                            tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground_canvas_drag")
                 _notify_overlay(end_pt[0], end_pt[1], click=False)
 
             if not used_fg and tier != "yielded_user_active":

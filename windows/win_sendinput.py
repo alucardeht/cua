@@ -331,44 +331,66 @@ def wait_for_user_input_pause(cua_mod: Any, min_idle_ms: int = 260, max_wait_s: 
 
 
 def run_tier4_foreground_assist(
-    cua_mod: Any, wid: int, focus_guard: Any, body: Callable[[], bool]
-) -> tuple[bool, bool]:
-    if is_user_hid_active(cua_mod):
-        return (False, True)
-    get_fg = getattr(cua_mod, "get_foreground_window", None)
-    restore_fg = getattr(cua_mod, "restore_foreground_window", None)
-    get_pos = getattr(cua_mod, "get_cursor_pos", None)
-    set_pos = getattr(cua_mod, "set_cursor_pos", None)
-    prev_fg = int(get_fg() or 0) if callable(get_fg) else 0
-    orig_cursor = get_pos() if callable(get_pos) else None
-    post_body_cursor: tuple[int, int] | None = None
-    focus_guard.disarm()
+    cua_mod: Any,
+    wid: int,
+    focus_guard: Any,
+    body: Callable[[], bool],
+    coordinator: Any = None,
+    target_pid: int = 0,
+    acquire_locks: bool = True,
+) -> tuple[bool, bool, bool]:
+    hid_lock = None
+    pid_lock = None
+    if coordinator is not None and acquire_locks:
+        hid_lock = coordinator.acquire_hid_lock(timeout_s=15.0)
+        if hid_lock is None:
+            return (False, False, True)
+        pid_lock = coordinator.acquire_pid_lock(int(target_pid or 0), timeout_s=15.0)
+        if pid_lock is None:
+            hid_lock.unlock()
+            return (False, False, True)
     try:
-        if callable(restore_fg) and prev_fg != int(wid):
-            restore_fg(int(wid))
-            time.sleep(0.055)
-        ok = bool(body())
-        post_body_cursor = get_pos() if callable(get_pos) else None
-        time.sleep(0.03)
-        return (ok, False)
+        if is_user_hid_active(cua_mod):
+            return (False, True, False)
+        get_fg = getattr(cua_mod, "get_foreground_window", None)
+        restore_fg = getattr(cua_mod, "restore_foreground_window", None)
+        get_pos = getattr(cua_mod, "get_cursor_pos", None)
+        set_pos = getattr(cua_mod, "set_cursor_pos", None)
+        prev_fg = int(get_fg() or 0) if callable(get_fg) else 0
+        orig_cursor = get_pos() if callable(get_pos) else None
+        post_body_cursor: tuple[int, int] | None = None
+        focus_guard.disarm()
+        try:
+            if callable(restore_fg) and prev_fg != int(wid):
+                restore_fg(int(wid))
+                time.sleep(0.055)
+            ok = bool(body())
+            post_body_cursor = get_pos() if callable(get_pos) else None
+            time.sleep(0.03)
+            return (ok, False, False)
+        finally:
+            user_moved = False
+            ref_pos = post_body_cursor or orig_cursor
+            if ref_pos is not None and callable(get_pos):
+                try:
+                    cur_pos = get_pos()
+                    if cur_pos is not None and (abs(cur_pos[0] - ref_pos[0]) > 16 or abs(cur_pos[1] - ref_pos[1]) > 16):
+                        user_moved = True
+                except Exception:
+                    pass
+            if not user_moved:
+                if orig_cursor is not None and callable(set_pos):
+                    try:
+                        set_pos(orig_cursor)
+                    except Exception:
+                        pass
+                if prev_fg and prev_fg != int(wid) and callable(restore_fg):
+                    try:
+                        restore_fg(prev_fg)
+                    except Exception:
+                        pass
     finally:
-        user_moved = False
-        ref_pos = post_body_cursor or orig_cursor
-        if ref_pos is not None and callable(get_pos):
-            try:
-                cur_pos = get_pos()
-                if cur_pos is not None and (abs(cur_pos[0] - ref_pos[0]) > 16 or abs(cur_pos[1] - ref_pos[1]) > 16):
-                    user_moved = True
-            except Exception:
-                pass
-        if not user_moved:
-            if orig_cursor is not None and callable(set_pos):
-                try:
-                    set_pos(orig_cursor)
-                except Exception:
-                    pass
-            if prev_fg and prev_fg != int(wid) and callable(restore_fg):
-                try:
-                    restore_fg(prev_fg)
-                except Exception:
-                    pass
+        if pid_lock is not None:
+            pid_lock.unlock()
+        if hid_lock is not None:
+            hid_lock.unlock()

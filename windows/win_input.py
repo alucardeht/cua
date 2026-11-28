@@ -134,8 +134,10 @@ def lines_to_wheel_delta(raw_lines: int) -> int:
 class FocusStealPreventer:
     """Restores prior foreground HWND if a background action unexpectedly steals focus while user is idle."""
 
-    def __init__(self) -> None:
+    def __init__(self, coordinator: Any = None) -> None:
         self._lock = threading.Lock()
+        self._coord = coordinator
+        self._thread_epochs = threading.local()
         self._token = 0
         self._timers: list[threading.Timer] = []
 
@@ -167,7 +169,12 @@ class FocusStealPreventer:
                 return False
         return False
 
-    def capture_before(self, target_hwnd: int, cua_mod: Any) -> tuple[int, tuple[int, int] | None]:
+    def capture_before(self, target_hwnd: int, cua_mod: Any, target_pid: int = 0) -> tuple[int, tuple[int, int] | None]:
+        if self._coord is not None:
+            try:
+                self._thread_epochs.value = (int(target_pid or 0), self._coord.current_epochs(int(target_pid or 0)))
+            except Exception:
+                self._thread_epochs.value = None
         get_fg = getattr(cua_mod, "get_foreground_window", None)
         get_pos = getattr(cua_mod, "get_cursor_pos", None)
         if not callable(get_fg):
@@ -199,6 +206,14 @@ class FocusStealPreventer:
                 pass
         return False
 
+    def _epochs_still_current(self, target_pid: int, expected_epochs: tuple[int, int] | None) -> bool:
+        if self._coord is None or expected_epochs is None:
+            return True
+        try:
+            return self._coord.current_epochs(int(target_pid or 0)) == expected_epochs
+        except Exception:
+            return True
+
     def restore_if_stolen(
         self,
         prev_fg: int,
@@ -215,11 +230,24 @@ class FocusStealPreventer:
         if not callable(get_fg) or not callable(restore_fg):
             return
 
-        def _check(expected_token: int | None = None) -> None:
+        expected_epochs: tuple[int, int] | None = None
+        if self._coord is not None:
+            snap = getattr(self._thread_epochs, "value", None)
+            if isinstance(snap, tuple) and len(snap) == 2 and snap[0] == int(target_pid or 0):
+                expected_epochs = snap[1]
+            else:
+                try:
+                    expected_epochs = self._coord.current_epochs(int(target_pid or 0))
+                except Exception:
+                    expected_epochs = None
+
+        def _check(expected_token: int | None = None, exp_ep: tuple[int, int] | None = expected_epochs) -> None:
             if expected_token is not None:
                 with self._lock:
                     if self._token != expected_token:
                         return
+            if not self._epochs_still_current(target_pid, exp_ep):
+                return
             if self._user_intervened(cua_mod, start_pos):
                 return
             try:
@@ -236,7 +264,7 @@ class FocusStealPreventer:
                 tok = self._token
                 self._timers = [t for t in self._timers if t.is_alive()]
                 for delay_s in (0.045, 0.14):
-                    timer = threading.Timer(delay_s, _check, args=(tok,))
+                    timer = threading.Timer(delay_s, _check, args=(tok, expected_epochs))
                     timer.daemon = True
                     timer.start()
                     self._timers.append(timer)
@@ -247,6 +275,35 @@ class FocusStealPreventer:
             for timer in self._timers:
                 timer.cancel()
             self._timers.clear()
+
+
+def cascade_window_if_overlapping(wid: int, sibling_count: int) -> bool:
+    """Gently offset a newly spawned browser window (+48x, +36y per sibling) without activating it."""
+    if sibling_count <= 0 or not is_live_win32():
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = ctypes.wintypes.HWND(int(wid))
+        rect = ctypes.wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+        w = max(100, int(rect.right - rect.left))
+        h = max(100, int(rect.bottom - rect.top))
+        vx = int(user32.GetSystemMetrics(76))
+        vy = int(user32.GetSystemMetrics(77))
+        vw = int(user32.GetSystemMetrics(78)) or 1920
+        vh = int(user32.GetSystemMetrics(79)) or 1080
+        step = min(4, max(1, int(sibling_count)))
+        new_x = max(vx, min(vx + vw - min(w, vw), int(rect.left) + step * 48))
+        new_y = max(vy, min(vy + vh - min(h, vh), int(rect.top) + step * 36))
+        if abs(new_x - int(rect.left)) < 8 and abs(new_y - int(rect.top)) < 8:
+            return False
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        return bool(user32.SetWindowPos(hwnd, 0, new_x, new_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+    except Exception:
+        return False
 
 
 def _with_thread_modifiers(user32: Any, msg_hwnd: Any, modifiers: list[str], body: Callable[[], None]) -> None:

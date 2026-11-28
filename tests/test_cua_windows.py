@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -18,6 +19,7 @@ if str(WINDOWS_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(WINDOWS_MCP_DIR))
 
 import cua_windows_mcp as win_mcp  # noqa: E402
+import win_coord  # noqa: E402
 import win_input  # noqa: E402
 import win_overlay  # noqa: E402
 
@@ -182,6 +184,9 @@ class CuaWindowsMcpTests(unittest.TestCase):
         self.assertIn("ax_mode", by_name["cua_act"]["inputSchema"]["properties"])
         self.assertEqual(by_name["cua_act"]["inputSchema"]["properties"]["ax_mode"]["enum"], ["auto", "diff", "full"])
         self.assertEqual(by_name["cua_act"]["inputSchema"]["properties"]["image"]["enum"], ["auto", "always", "never"])
+        for tool_name in ("cua_windows", "cua_observe", "cua_act", "cua_close_stream"):
+            self.assertIn("agent_id", by_name[tool_name]["inputSchema"]["properties"])
+        self.assertIn("force", by_name["cua_close_stream"]["inputSchema"]["properties"])
 
     def test_cua_windows_and_observe_inline_jpeg(self):
         items = [
@@ -931,6 +936,191 @@ class CuaWindowsMcpTests(unittest.TestCase):
             )
             self.assertIn("tier=select_file_dialog_still_open", stuck_sf["content"][0]["text"])
             self.assertIn("any_failed=True", stuck_sf["content"][0]["text"])
+
+    def test_multi_agent_concurrency_locks_leases_epochs_and_parallel_rpc(self):
+        with tempfile.TemporaryDirectory() as td:
+            coord = win_coord.ConcurrencyCoordinator(td)
+
+            # 1. Agent ID sanitization, PID/HID lock exclusion, and epoch monotonicity
+            self.assertEqual(coord.sanitize_agent_id('  Agent "One" \n '), "Agent__One")
+            self.assertIsNone(coord.sanitize_agent_id("   "))
+
+            ep0 = coord.current_epochs(900)
+            p1 = coord.acquire_pid_lock(900, timeout_s=1.0)
+            self.assertIsNotNone(p1)
+            ep1 = coord.current_epochs(900)
+            self.assertEqual(ep1, (ep0[0], ep0[1] + 1))
+            self.assertIsNone(coord.acquire_pid_lock(900, timeout_s=0.06))
+            p1.unlock()
+            p2 = coord.acquire_pid_lock(900, timeout_s=0.5)
+            self.assertIsNotNone(p2)
+            p2.unlock()
+
+            h1 = coord.acquire_hid_lock(timeout_s=1.0)
+            self.assertIsNotNone(h1)
+            ep2 = coord.current_epochs(900)
+            self.assertEqual(ep2[0], ep0[0] + 1)
+            self.assertIsNone(coord.acquire_hid_lock(timeout_s=0.06))
+            h1.unlock()
+
+            # 2. Dead MCP process leases are automatically reaped
+            dead_state = {
+                "hid_epoch": ep2[0],
+                "pid_epochs": {"900": ep2[1]},
+                "leases": {"5555": {"owner": "ghost", "app_pid": 900, "mcp_pid": 999999, "updated_at": time.time()}},
+                "activity": {},
+            }
+            coord.state_path.write_text(json.dumps(dead_state), encoding="utf-8")
+            self.assertEqual(coord.all_lease_owners(), {})
+
+            # 3. FocusStealPreventer yields when another agent bumps PID or HID epoch
+            guard = win_input.FocusStealPreventer(coordinator=coord)
+            cua_fg = make_fake_cua_mod()
+            cua_fg.current_fg = 9999
+            cua_fg.cursor_pos = (100, 100)
+            cua_fg.get_idle_ms = lambda: 5000
+            prev_fg, start_pos = guard.capture_before(4242, cua_fg, target_pid=900)
+            cua_fg.current_fg = 4242
+            # Simulate Agent B acquiring PID lock (bumping pid_epoch for 900)
+            other_lk = coord.acquire_pid_lock(900, timeout_s=0.5)
+            self.assertIsNotNone(other_lk)
+            other_lk.unlock()
+            guard.restore_if_stolen(prev_fg, start_pos, 4242, 900, cua_fg, schedule_trailing=False)
+            self.assertEqual(cua_fg.current_fg, 4242)
+
+            # 4. Cooperative window leases, owner= listing, conflict rejection, and scoped close
+            cua_multi = make_fake_cua_mod()
+            win_list = [
+                {"window_id": 4242, "pid": 900, "app": "chrome", "title": "Book A", "bounds": [0, 0, 1280, 720], "focused": True, "minimized": False},
+                {"window_id": 4243, "pid": 900, "app": "chrome", "title": "Book B", "bounds": [48, 36, 1280, 720], "focused": False, "minimized": False},
+            ]
+            cua_multi.list_windows = lambda: [dict(w) for w in win_list]
+            cua_multi.open_browser_window = lambda browser, url=None, isolated=False: {"window_id": 4243}
+
+            in_flight = 0
+            max_in_flight = 0
+            in_flight_lock = threading.Lock()
+
+            def _slow_dispatch(window_id, action, cache_dir=None):
+                nonlocal in_flight, max_in_flight
+                with in_flight_lock:
+                    in_flight += 1
+                    if in_flight > max_in_flight:
+                        max_in_flight = in_flight
+                try:
+                    time.sleep(0.12)
+                    cua_multi.dispatched.append((int(window_id), dict(action)))
+                    return {"center": [action.get("x", 0), action.get("y", 0)]}
+                finally:
+                    with in_flight_lock:
+                        in_flight -= 1
+
+            cua_multi.dispatch_window_action = _slow_dispatch
+            uia = FakeUIAWorker(
+                items=[{"id": "e1", "role": "Button", "label": "Publish", "value": "", "bounds": [20, 40, 120, 40], "runtime_id": "1.1"}],
+                fail_act=True,
+            )
+            server = win_mcp.CuaWindowsServer(cua_mod=cua_multi, uia_worker=uia, coord=coord)
+
+            # Agent A claims window 4242 via observe; Agent B spawns window 4243 via new_window
+            server.handle_tool_call("cua_observe", {"window_id": 4242, "image": False, "agent_id": "agent-a"})
+            nw = server.handle_tool_call("cua_windows", {"open_url": "https://example.com", "new_window": True, "agent_id": "agent-b"})
+            self.assertIn("new_window_id=4243", nw["content"][0]["text"])
+            self.assertIn("owner=agent-a", nw["content"][0]["text"])
+            self.assertIn("owner=agent-b", nw["content"][0]["text"])
+
+            # Agent B attempting to mutate Agent A's window fails fast without dispatching
+            dispatched_before = len(cua_multi.dispatched)
+            conflict = server.handle_tool_call(
+                "cua_act",
+                {
+                    "window_id": 4242,
+                    "agent_id": "agent-b",
+                    "actions": [{"type": "click", "id": "e1"}],
+                    "observe_after": False,
+                    "settle_ms": 0,
+                },
+            )
+            conflict_text = conflict["content"][0]["text"]
+            self.assertIn("tier=window_owned_by_other_agent", conflict_text)
+            self.assertIn("WINDOW LEASE CONFLICT", conflict_text)
+            self.assertEqual(len(cua_multi.dispatched), dispatched_before)
+
+            # 5. Two concurrent agents acting on two windows of SAME browser PID (900) serialize cleanly (max_in_flight == 1)
+            server.handle_tool_call("cua_observe", {"window_id": 4243, "image": False, "agent_id": "agent-b"})
+            results: dict[str, dict] = {}
+            barrier = threading.Barrier(2)
+
+            def _worker(tag: str, wid_target: int) -> None:
+                barrier.wait(timeout=2.0)
+                results[tag] = server.handle_tool_call(
+                    "cua_act",
+                    {
+                        "window_id": wid_target,
+                        "agent_id": tag,
+                        "actions": [{"type": "click", "id": "e1"}],
+                        "observe_after": False,
+                        "settle_ms": 0,
+                    },
+                )
+
+            t_a = threading.Thread(target=_worker, args=("agent-a", 4242))
+            t_b = threading.Thread(target=_worker, args=("agent-b", 4243))
+            t_a.start()
+            t_b.start()
+            t_a.join(timeout=5.0)
+            t_b.join(timeout=5.0)
+            self.assertEqual(max_in_flight, 1)
+            self.assertIn("any_failed=False", results["agent-a"]["content"][0]["text"])
+            self.assertIn("any_failed=False", results["agent-b"]["content"][0]["text"])
+
+            # 6. Untagged cua_close_stream protects active leases; agent-scoped close touches only agent-a
+            scoped = server.handle_tool_call("cua_close_stream", {})
+            self.assertIn("window_id=SCOPED", scoped["content"][0]["text"])
+            self.assertFalse(uia.closed)
+            self.assertTrue(server.cache.get_entries(4242))
+            self.assertTrue(server.cache.get_entries(4243))
+
+            close_a = server.handle_tool_call("cua_close_stream", {"agent_id": "agent-a"})
+            self.assertIn("closed agent_id=agent-a", close_a["content"][0]["text"])
+            self.assertEqual(server.cache.get_entries(4242), [])
+            self.assertTrue(server.cache.get_entries(4243))
+            self.assertEqual(coord.all_lease_owners(), {4243: "agent-b"})
+
+            # 7. Concurrent JSON-RPC serve_stdio: fast cua_observe overtakes slow wait_ms cua_act
+            req_slow = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "cua_act",
+                        "arguments": {
+                            "window_id": 4243,
+                            "agent_id": "agent-b",
+                            "actions": [{"type": "wait_ms", "ms": 360}],
+                            "observe_after": False,
+                            "settle_ms": 0,
+                        },
+                    },
+                }
+            )
+            req_fast = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 102,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "cua_observe",
+                        "arguments": {"window_id": 4242, "image": False, "agent_id": "agent-a"},
+                    },
+                }
+            )
+            in_buf = io.BytesIO((req_slow + "\n" + req_fast + "\n").encode("utf-8"))
+            out_buf = io.BytesIO()
+            win_mcp.serve_stdio(server, in_buf, out_buf)
+            rpc_replies = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+            self.assertEqual([r["id"] for r in rpc_replies], [102, 101])
 
 
 @unittest.skipUnless(sys.platform == "win32", "Requires Windows desktop")

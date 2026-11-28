@@ -71,7 +71,9 @@ class LiveMacOSMcpIntegrationTests(unittest.TestCase):
 
     def test_mcp_initialize_tools_observe_cold_warm_and_clean_exit(self):
         binary = find_cua_binary()
-        env = {**os.environ, "CUA_DISABLE_OVERLAY": "1"}
+        coord_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(coord_tmp.cleanup)
+        env = {**os.environ, "CUA_DISABLE_OVERLAY": "1", "CUA_COORD_DIR": coord_tmp.name}
         proc = subprocess.Popen(
             [binary, "--mcp"],
             stdin=subprocess.PIPE,
@@ -181,9 +183,13 @@ class LiveMacOSMcpIntegrationTests(unittest.TestCase):
                     self.assertLessEqual(col_im.width, 1536)
                     self.assertGreater(col_im.width, 320)
 
-            # Schema parity check for ax_mode & smart wait actions
-            cua_act_schema = next(t for t in tools_resp["result"]["tools"] if t["name"] == "cua_act")
+            # Schema parity check for ax_mode, smart wait actions, and multi-agent concurrency params
+            by_name = {t["name"]: t for t in tools_resp["result"]["tools"]}
+            cua_act_schema = by_name["cua_act"]
             self.assertEqual(cua_act_schema["inputSchema"]["properties"]["ax_mode"]["enum"], ["auto", "diff", "full"])
+            for tool_name in ("cua_windows", "cua_observe", "cua_act", "cua_close_stream"):
+                self.assertIn("agent_id", by_name[tool_name]["inputSchema"]["properties"])
+            self.assertIn("force", by_name["cua_close_stream"]["inputSchema"]["properties"])
 
             # Safe non-mutating check for compact AX diff and wait_gone when element absent
             diff_act = self._rpc(proc, 7, "tools/call", {
@@ -284,7 +290,79 @@ class LiveMacOSMcpIntegrationTests(unittest.TestCase):
             ping_resp = json.loads(proc.stdout.readline())
             self.assertEqual(ping_resp["id"], 13)
 
-            close = self._rpc(proc, 14, "tools/call", {
+            # Multi-agent cooperative window lease + protected cua_close_stream + concurrent JSON-RPC dispatch
+            obs_lease = self._rpc(proc, 14, "tools/call", {
+                "name": "cua_observe",
+                "arguments": {"window_id": wid, "image": False, "ax": False, "agent_id": "test-agent-a"},
+            })
+            self.assertFalse(obs_lease["result"]["isError"])
+
+            win_owned = self._rpc(proc, 15, "tools/call", {"name": "cua_windows", "arguments": {}})
+            self.assertIn("owner=test-agent-a", win_owned["result"]["content"][0]["text"])
+
+            # Different agent attempting to mutate leased window is blocked cleanly with zero OS input
+            conflict = self._rpc(proc, 16, "tools/call", {
+                "name": "cua_act",
+                "arguments": {
+                    "window_id": wid,
+                    "agent_id": "test-agent-b",
+                    "actions": [{"type": "key", "value": "escape"}],
+                    "observe_after": False,
+                    "image": "never",
+                    "settle_ms": 0,
+                },
+            })
+            conflict_text = conflict["result"]["content"][0]["text"]
+            self.assertIn("tier=window_owned_by_other_agent", conflict_text)
+            self.assertIn("WINDOW LEASE CONFLICT", conflict_text)
+
+            # Untagged cua_close_stream without force must protect test-agent-a's active lease
+            scoped_close = self._rpc(proc, 17, "tools/call", {
+                "name": "cua_close_stream",
+                "arguments": {},
+            })
+            scoped_text = scoped_close["result"]["content"][0]["text"]
+            self.assertIn("window_id=SCOPED", scoped_text)
+            self.assertIn(str(wid), scoped_text)
+
+            # Concurrent JSON-RPC dispatch: fast cua_windows overtakes slow wait_ms cua_act on same MCP process
+            proc.stdin.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "tools/call",
+                "params": {
+                    "name": "cua_act",
+                    "arguments": {
+                        "window_id": wid,
+                        "agent_id": "test-agent-a",
+                        "actions": [{"type": "wait_ms", "ms": 380}],
+                        "observe_after": False,
+                        "image": "never",
+                        "settle_ms": 0,
+                    },
+                },
+            }) + "\n")
+            proc.stdin.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "tools/call",
+                "params": {"name": "cua_windows", "arguments": {}},
+            }) + "\n")
+            proc.stdin.flush()
+            first_conc = json.loads(proc.stdout.readline())
+            second_conc = json.loads(proc.stdout.readline())
+            self.assertEqual(first_conc["id"], 19, f"Expected fast cua_windows (19) before slow wait_ms (18), got {first_conc['id']}")
+            self.assertEqual(second_conc["id"], 18)
+
+            # Scoped release by agent_id cleans only test-agent-a's lease
+            close_agent = self._rpc(proc, 20, "tools/call", {
+                "name": "cua_close_stream",
+                "arguments": {"agent_id": "test-agent-a"},
+            })
+            self.assertIn("closed agent_id=test-agent-a", close_agent["result"]["content"][0]["text"])
+            self.assertIn(str(wid), close_agent["result"]["content"][0]["text"])
+
+            close = self._rpc(proc, 21, "tools/call", {
                 "name": "cua_close_stream",
                 "arguments": {"window_id": wid},
             })

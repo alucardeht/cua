@@ -134,10 +134,10 @@ Both `macos/cua_macos.swift` and `windows/cua_windows_mcp.py` identify as server
 
 | Tool | Required Args | Optional Args | Purpose |
 |---|---|---|---|
-| `cua_windows` | — | `open_app`, `open_url`, `new_window` (`false`) | Lists visible desktop windows (`wid`, `pid`, `app`, `title`, `rect`, `FOCUSED`) or launches an app/URL/dedicated same-profile browser window (`new_window_id`) without stealing focus |
-| `cua_observe` | `window_id` | `image` (`true`), `ax` (`true`), `max_edge` (`1280`), `save_path`, `crop` (`[x,y,w,h]`) | Returns cached accessibility elements (`e1..eN`, hoisted tabs, `sel`/`dis` flags, compact `@cx,cy` coords) and an inline base64 JPEG in unified `coord_space` in one turn |
-| `cua_act` | `window_id`, `actions` | `observe_after` (`true`), `ax_mode` (`"auto"`\|`"diff"`\|`"full"`), `image` (`"auto"`\|`"always"`\|`"never"`), `allow_activate` (`true`), `stop_on_error` (`true`), `settle_ms`, `max_edge`, `collage_path` | Executes batched background-first actions, guards against manual tab switches (`user_switched_tab`) and concurrent human input (`yielded_user_active`), animates an occlusion-clipped virtual cursor, and returns compact stable-ID AX diffs + conditional JPEG |
-| `cua_close_stream` | — | `window_id` | Closes active capture streams, clears cached element handles, hides the virtual cursor overlay, and releases worker resources |
+| `cua_windows` | — | `open_app`, `open_url`, `new_window` (`false`), `agent_id` | Lists visible desktop windows (`wid`, `pid`, `app`, `title`, `rect`, `FOCUSED`, `owner`) or launches an app/URL/dedicated same-profile browser window (auto-cascaded away from sibling leased windows, reporting `new_window_id`) without stealing focus |
+| `cua_observe` | `window_id` | `image` (`true`), `ax` (`true`), `max_edge` (`1280`), `save_path`, `crop` (`[x,y,w,h]`), `agent_id` | Returns cached accessibility elements (`e1..eN`, hoisted tabs, `sel`/`dis` flags, compact `@cx,cy` coords) and an inline base64 JPEG in unified `coord_space` in one turn without blocking other windows |
+| `cua_act` | `window_id`, `actions` | `observe_after` (`true`), `ax_mode` (`"auto"`\|`"diff"`\|`"full"`), `image` (`"auto"`\|`"always"`\|`"never"`), `allow_activate` (`true`), `stop_on_error` (`true`), `settle_ms`, `max_edge`, `collage_path`, `agent_id` | Executes batched background-first actions, serializes same-PID mutations and global Tier 4 HID/file dialogs across concurrent agents via strict-hierarchy locks + shared focus epochs, enforces cooperative `agent_id` window leases (`window_owned_by_other_agent`), guards against manual tab switches (`user_switched_tab`) and concurrent human input (`yielded_user_active`), animates an occlusion-clipped virtual cursor, and returns compact stable-ID AX diffs + conditional JPEG |
+| `cua_close_stream` | — | `window_id`, `agent_id`, `force` (`false`) | Closes active capture streams, clears cached element handles, hides the virtual cursor overlay, and releases window leases for `window_id`, `agent_id`, or unprotected windows (`force: true` tears down all) |
 
 ### Supported `cua_act` Actions
 
@@ -167,7 +167,7 @@ Use the MCP server for interactive observe/act loops. Use `window_cua.py` for H.
 ├── windows/
 │   ├── cua_windows_mcp.py              # Python stdio MCP server reusing window_cua.py
 │   ├── uia_worker.ps1                  # Persistent DPI-aware PowerShell UI Automation worker
-│   └── win_*.py                        # Modular capture, cache, UIA, input, SendInput, batch, and overlay engines
+│   └── win_*.py                        # Modular coord, capture, cache, UIA, input, SendInput, batch, and overlay engines
 ├── skills/computer-use/
 │   ├── SKILL.md                        # Portable Agent Skill instructions
 │   ├── scripts/window_cua.py           # Cross-platform CLI (macOS, Windows, Linux) + shared Windows engine
