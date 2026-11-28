@@ -1095,6 +1095,8 @@ private final class AXCache: @unchecked Sendable {
     private var lastTitleByWindow: [Int: String] = [:]
     private var lastWalkedTitleByWindow: [Int: String] = [:]
     private var lastWebAreaByWindow: [Int: AXUIElement] = [:]
+    private var everHadNestedWebByWindow: [Int: Bool] = [:]
+    private var lostNestedPageByWindow: [Int: Bool] = [:]
 
     private static func stableKey(_ e: AXElemEntry) -> String {
         let r = e.isTab ? "tab" : e.role
@@ -1318,6 +1320,33 @@ private final class AXCache: @unchecked Sendable {
         return el
     }
 
+    func hadNestedWebArea(windowID: Int) -> Bool {
+        lock.lock()
+        let v = everHadNestedWebByWindow[windowID] ?? false
+        lock.unlock()
+        return v
+    }
+
+    func setNestedPageOutcome(windowID: Int, hasNestedWeb: Bool, pageContentCount: Int) {
+        lock.lock()
+        if hasNestedWeb && pageContentCount > 0 {
+            everHadNestedWebByWindow[windowID] = true
+            lostNestedPageByWindow[windowID] = false
+        } else if everHadNestedWebByWindow[windowID] == true {
+            lostNestedPageByWindow[windowID] = (pageContentCount == 0)
+        } else {
+            lostNestedPageByWindow[windowID] = false
+        }
+        lock.unlock()
+    }
+
+    func lostNestedPageContent(windowID: Int) -> Bool {
+        lock.lock()
+        let v = lostNestedPageByWindow[windowID] ?? false
+        lock.unlock()
+        return v
+    }
+
     func cachedWindowIDs() -> Set<Int> {
         lock.lock()
         let ids = Set(entriesByWindow.keys)
@@ -1339,6 +1368,8 @@ private final class AXCache: @unchecked Sendable {
             lastTitleByWindow.removeValue(forKey: wid)
             lastWalkedTitleByWindow.removeValue(forKey: wid)
             lastWebAreaByWindow.removeValue(forKey: wid)
+            everHadNestedWebByWindow.removeValue(forKey: wid)
+            lostNestedPageByWindow.removeValue(forKey: wid)
         } else {
             entriesByWindow.removeAll()
             allTabsByWindow.removeAll()
@@ -1348,6 +1379,8 @@ private final class AXCache: @unchecked Sendable {
             lastTitleByWindow.removeAll()
             lastWalkedTitleByWindow.removeAll()
             lastWebAreaByWindow.removeAll()
+            everHadNestedWebByWindow.removeAll()
+            lostNestedPageByWindow.removeAll()
         }
         lock.unlock()
     }
@@ -1993,6 +2026,9 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
     }
 
     let nativeChromeTabsFound = !tabEntries.isEmpty
+    let pass1TabCount = tabEntries.count
+    let pass1Visited = visited
+    let pass1SeenKeys = seenKeys
     // Pass 2: Walk AXWebArea(s), hoisting real browser tabs + inner page content ahead of browser chrome
     var pageWebEntries: [AXElemEntry] = []
     var pageSidebarEntries: [AXElemEntry] = []
@@ -2007,120 +2043,146 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
         waitForPopulatedWebAreaIfEmpty(webRoot: firstWeb.0, appElem: appElem, winInfo: winInfo, budgetMs: 600)
     }
 
-    var promotedRowKeys: Set<String> = []
-    var nativeInteractiveRowKeys: Set<String> = []
-    var webPruned = 0
+    func runPass2() {
+        if tabEntries.count > pass1TabCount {
+            tabEntries.removeSubrange(pass1TabCount..<tabEntries.count)
+        }
+        visited = pass1Visited
+        seenKeys = pass1SeenKeys
+        pageWebEntries.removeAll(keepingCapacity: true)
+        pageSidebarEntries.removeAll(keepingCapacity: true)
+        pageTexts.removeAll(keepingCapacity: true)
+        outerWebEntries.removeAll(keepingCapacity: true)
+        outerSidebarEntries.removeAll(keepingCapacity: true)
+        outerTexts.removeAll(keepingCapacity: true)
+        hasNestedWebArea = false
+        deepestWebArea = webAreas.first?.0
 
-    for (webRoot, webRect) in webAreas {
-        var webQueue: [(node: AXUIElement, underTabGroup: Bool, webDepth: Int, parentTiny: Bool, parentWasList: Bool, clickableRow: (element: AXUIElement, rect: CGRect, key: String)?)] = [(webRoot, false, 1, false, false, nil)]
-        var wIdx = 0
-        while wIdx < webQueue.count && visited < maxNodes && (visited + webPruned) < maxNodes * 4 && (min(tabEntries.count, 24) + pageWebEntries.count) < maxElements {
-            if !hasNestedWebArea && (min(tabEntries.count, 24) + chromeEntries.count + outerWebEntries.count) >= maxElements {
-                break
-            }
-            let cur = webQueue[wIdx]
-            wIdx += 1
+        var promotedRowKeys: Set<String> = []
+        var nativeInteractiveRowKeys: Set<String> = []
+        var webPruned = 0
 
-            let snap = copyAXBatchSnapshot(cur.node)
-            let isTiny = snap.role != "AXWebArea"
-                && ((snap.rect != nil && (snap.rect!.width <= 2.0 || snap.rect!.height <= 2.0)) || snap.subrole == "AXEmptyGroup")
-            let offWin = (snap.rect != nil && !snap.rect!.intersects(winInfo.bounds))
-            if shouldPruneCollapsedNode(parentTiny: cur.parentTiny, isTiny: isTiny, offWin: offWin) {
-                webPruned += 1
-                continue
-            }
-            visited += 1
-
-            let isNestedWeb = !CFEqual(cur.node, webRoot) && snap.role == "AXWebArea"
-            let nextDepth = isNestedWeb ? (cur.webDepth + 1) : cur.webDepth
-            if nextDepth >= 2 {
-                hasNestedWebArea = true
-                if isNestedWeb {
-                    deepestWebArea = cur.node
+        for (webRoot, webRect) in webAreas {
+            var webQueue: [(node: AXUIElement, underTabGroup: Bool, webDepth: Int, parentTiny: Bool, parentWasList: Bool, clickableRow: (element: AXUIElement, rect: CGRect, key: String)?)] = [(webRoot, false, 1, false, false, nil)]
+            var wIdx = 0
+            while wIdx < webQueue.count && visited < maxNodes && (visited + webPruned) < maxNodes * 4 && (min(tabEntries.count, 24) + pageWebEntries.count) < maxElements {
+                if !hasNestedWebArea && (min(tabEntries.count, 24) + chromeEntries.count + outerWebEntries.count) >= maxElements {
+                    break
                 }
-            }
-            let inTabStrip = cur.underTabGroup || snap.role == "AXTabGroup"
-            let isListContainer = (snap.role == "AXList" || snap.role == "AXMenu" || snap.subrole == "AXContentList")
-            var nextClickableRow = isListContainer ? nil : cur.clickableRow
-            if nextClickableRow == nil, cur.parentWasList,
-               (snap.role == "AXGroup" || snap.role == "AXGenericElement"),
-               let r = snap.rect, snap.children.count >= 1, snap.children.count <= 8 {
-                let rel = CGRect(
-                    x: r.origin.x - winInfo.bounds.origin.x,
-                    y: r.origin.y - winInfo.bounds.origin.y,
-                    width: r.width,
-                    height: r.height
-                )
-                let visibleCompact = rel.maxX > 0 && rel.maxY > 0
-                    && rel.minX < winInfo.bounds.width && rel.minY < winInfo.bounds.height
-                    && rel.width >= 20 && rel.width <= 600 && rel.height >= 16 && rel.height <= 88
-                if visibleCompact, copyAXActions(cur.node).contains("AXPress") {
-                    let rKey = "\(Int(rel.minX / 4))|\(Int(rel.minY / 4))|\(Int(rel.height / 4))"
-                    nextClickableRow = (cur.node, rel, rKey)
-                }
-            }
+                let cur = webQueue[wIdx]
+                wIdx += 1
 
-            if var entry = extractElementIfUseful(node: cur.node, snap: snap, winInfo: winInfo, inWebArea: true, inTabGroup: inTabStrip, webDepth: nextDepth, seenKeys: &seenKeys) {
-                if let row = cur.clickableRow {
-                    if entry.role != "AXStaticText" {
-                        nativeInteractiveRowKeys.insert(row.key)
-                    } else if !nativeInteractiveRowKeys.contains(row.key) && !promotedRowKeys.contains(row.key) {
-                        let lbl = (!entry.title.isEmpty ? entry.title : entry.value).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !lbl.isEmpty {
-                            promotedRowKeys.insert(row.key)
-                            entry = AXElemEntry(
-                                id: "",
-                                element: row.element,
-                                role: "AXMenuItem",
-                                subrole: "",
-                                title: String(lbl.prefix(64)),
-                                value: "",
-                                rect: row.rect,
-                                enabled: entry.enabled,
-                                selected: false,
-                                inWebArea: true,
-                                isTab: false,
-                                actions: ["AXPress"]
-                            )
+                let snap = copyAXBatchSnapshot(cur.node)
+                let isTiny = snap.role != "AXWebArea"
+                    && ((snap.rect != nil && (snap.rect!.width <= 2.0 || snap.rect!.height <= 2.0)) || snap.subrole == "AXEmptyGroup")
+                let offWin = (snap.rect != nil && !snap.rect!.intersects(winInfo.bounds))
+                if shouldPruneCollapsedNode(parentTiny: cur.parentTiny, isTiny: isTiny, offWin: offWin) {
+                    webPruned += 1
+                    continue
+                }
+                visited += 1
+
+                let isNestedWeb = !CFEqual(cur.node, webRoot) && snap.role == "AXWebArea"
+                let nextDepth = isNestedWeb ? (cur.webDepth + 1) : cur.webDepth
+                if nextDepth >= 2 {
+                    hasNestedWebArea = true
+                    if isNestedWeb {
+                        deepestWebArea = cur.node
+                    }
+                }
+                let inTabStrip = cur.underTabGroup || snap.role == "AXTabGroup"
+                let isListContainer = (snap.role == "AXList" || snap.role == "AXMenu" || snap.subrole == "AXContentList")
+                var nextClickableRow = isListContainer ? nil : cur.clickableRow
+                if nextClickableRow == nil, cur.parentWasList,
+                   (snap.role == "AXGroup" || snap.role == "AXGenericElement"),
+                   let r = snap.rect, snap.children.count >= 1, snap.children.count <= 8 {
+                    let rel = CGRect(
+                        x: r.origin.x - winInfo.bounds.origin.x,
+                        y: r.origin.y - winInfo.bounds.origin.y,
+                        width: r.width,
+                        height: r.height
+                    )
+                    let visibleCompact = rel.maxX > 0 && rel.maxY > 0
+                        && rel.minX < winInfo.bounds.width && rel.minY < winInfo.bounds.height
+                        && rel.width >= 20 && rel.width <= 600 && rel.height >= 16 && rel.height <= 88
+                    if visibleCompact, copyAXActions(cur.node).contains("AXPress") {
+                        let rKey = "\(Int(rel.minX / 4))|\(Int(rel.minY / 4))|\(Int(rel.height / 4))"
+                        nextClickableRow = (cur.node, rel, rKey)
+                    }
+                }
+
+                if var entry = extractElementIfUseful(node: cur.node, snap: snap, winInfo: winInfo, inWebArea: true, inTabGroup: inTabStrip, webDepth: nextDepth, seenKeys: &seenKeys) {
+                    if let row = cur.clickableRow {
+                        if entry.role != "AXStaticText" {
+                            nativeInteractiveRowKeys.insert(row.key)
+                        } else if !nativeInteractiveRowKeys.contains(row.key) && !promotedRowKeys.contains(row.key) {
+                            let lbl = (!entry.title.isEmpty ? entry.title : entry.value).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !lbl.isEmpty {
+                                promotedRowKeys.insert(row.key)
+                                entry = AXElemEntry(
+                                    id: "",
+                                    element: row.element,
+                                    role: "AXMenuItem",
+                                    subrole: "",
+                                    title: String(lbl.prefix(64)),
+                                    value: "",
+                                    rect: row.rect,
+                                    enabled: entry.enabled,
+                                    selected: false,
+                                    inWebArea: true,
+                                    isTab: false,
+                                    actions: ["AXPress"]
+                                )
+                            }
+                        }
+                    }
+                    let isLeftSidebar = webRect.width > 960
+                        && (entry.role == "AXLink" || entry.role == "AXStaticText")
+                        && entry.rect.maxX < (webRect.minX + 240)
+                        && entry.rect.minY > (webRect.minY + 68)
+                    // Only hoist actual browser tab-bar tabs (Vivaldi outer browser.html at depth 1 when Pass 1 had no native tabs); keep in-page ARIA tabs inside pageWebEntries
+                    let isBrowserStripTab = entry.isTab && cur.webDepth == 1 && !nativeChromeTabsFound
+                    if isBrowserStripTab {
+                        if tabEntries.count < 80 {
+                            tabEntries.append(entry)
+                        }
+                    } else if cur.webDepth >= 2 {
+                        if isLeftSidebar {
+                            if pageSidebarEntries.count < 40 { pageSidebarEntries.append(entry) }
+                        } else if entry.role == "AXStaticText" {
+                            if pageTexts.count < 50 { pageTexts.append(entry) }
+                        } else {
+                            pageWebEntries.append(entry)
+                        }
+                    } else if outerWebEntries.count < 110 {
+                        if isLeftSidebar {
+                            if outerSidebarEntries.count < 40 { outerSidebarEntries.append(entry) }
+                        } else if entry.role == "AXStaticText" {
+                            if outerTexts.count < 50 { outerTexts.append(entry) }
+                        } else {
+                            outerWebEntries.append(entry)
                         }
                     }
                 }
-                let isLeftSidebar = webRect.width > 960
-                    && (entry.role == "AXLink" || entry.role == "AXStaticText")
-                    && entry.rect.maxX < (webRect.minX + 240)
-                    && entry.rect.minY > (webRect.minY + 68)
-                // Only hoist actual browser tab-bar tabs (Vivaldi outer browser.html at depth 1 when Pass 1 had no native tabs); keep in-page ARIA tabs inside pageWebEntries
-                let isBrowserStripTab = entry.isTab && cur.webDepth == 1 && !nativeChromeTabsFound
-                if isBrowserStripTab {
-                    if tabEntries.count < 80 {
-                        tabEntries.append(entry)
-                    }
-                } else if cur.webDepth >= 2 {
-                    if isLeftSidebar {
-                        if pageSidebarEntries.count < 40 { pageSidebarEntries.append(entry) }
-                    } else if entry.role == "AXStaticText" {
-                        if pageTexts.count < 50 { pageTexts.append(entry) }
-                    } else {
-                        pageWebEntries.append(entry)
-                    }
-                } else if outerWebEntries.count < 110 {
-                    if isLeftSidebar {
-                        if outerSidebarEntries.count < 40 { outerSidebarEntries.append(entry) }
-                    } else if entry.role == "AXStaticText" {
-                        if outerTexts.count < 50 { outerTexts.append(entry) }
-                    } else {
-                        outerWebEntries.append(entry)
-                    }
-                }
-            }
 
-            let children = resolveNodeChildren(node: cur.node, snap: snap, inWebArea: true)
-            if !children.isEmpty {
-                for ch in children.prefix(250) where webQueue.count < maxNodes * 2 {
-                    webQueue.append((ch, inTabStrip, nextDepth, isTiny, isListContainer, nextClickableRow))
+                let children = resolveNodeChildren(node: cur.node, snap: snap, inWebArea: true)
+                if !children.isEmpty {
+                    for ch in children.prefix(250) where webQueue.count < maxNodes * 2 {
+                        webQueue.append((ch, inTabStrip, nextDepth, isTiny, isListContainer, nextClickableRow))
+                    }
                 }
             }
         }
+    }
+
+    runPass2()
+    // Re-probe once if a nested-page browser (e.g. Vivaldi outer browser.html) transiently returned 0 inner-page controls during a modal/DOM re-render
+    if isKnownBrowser && !webAreas.isEmpty
+        && pageWebEntries.isEmpty && pageTexts.isEmpty && pageSidebarEntries.isEmpty
+        && AXCache.shared.hadNestedWebArea(windowID: winInfo.windowID) {
+        usleep(85_000)
+        flushPendingWebUpdates(appElem: appElem, winInfo: winInfo)
+        runPass2()
     }
 
     func dedupTexts(_ texts: [AXElemEntry], against allInteractive: [AXElemEntry]) -> [AXElemEntry] {
@@ -2210,6 +2272,11 @@ private func walkAndCacheAX(winInfo: WinInfo, maxNodes: Int = 3200, maxElements:
     if let dw = deepestWebArea {
         AXCache.shared.setLastWebArea(windowID: winInfo.windowID, element: dw)
     }
+    AXCache.shared.setNestedPageOutcome(
+        windowID: winInfo.windowID,
+        hasNestedWeb: hasNestedWebArea,
+        pageContentCount: pageWebEntries.count + pageTexts.count + pageSidebarEntries.count
+    )
     if (!isKnownBrowser && numbered.count > 4) || !webAreas.isEmpty {
         AXEnablementCache.shared.markReady(pid: winInfo.pid)
     }
@@ -4277,6 +4344,14 @@ private func mouseButtonParams(_ button: String) -> (btn: CGMouseButton, down: C
     }
 }
 
+/// CoreGraphics `CGEvent.timestamp` expects nanoseconds since boot (`CLOCK_UPTIME_RAW`),
+/// matching `NSEvent.timestamp * 1e9`. Raw `mach_absolute_time()` ticks at 24 MHz on Apple Silicon
+/// (41.67x smaller than nanoseconds), causing Chromium/Blink SoftNavigationHeuristics renderer crashes.
+@inline(__always)
+private func currentCGEventTimestampNs() -> CGEventTimestamp {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+}
+
 private func skyLightBackgroundClick(
     winInfo: WinInfo,
     relPoint: CGPoint,
@@ -4297,7 +4372,7 @@ private func skyLightBackgroundClick(
         guard let moveEv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: absPt, mouseButton: .left) else {
             return false
         }
-        moveEv.timestamp = mach_absolute_time()
+        moveEv.timestamp = currentCGEventTimestampNs()
         stampWindowEvent(moveEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedTarget, phase: 2, clickState: 0, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
         SkyLightBridge.shared.postEventToPid(moveEv, pid: winInfo.pid, attachAuthMessage: false)
         usleep(sendPrimer ? 12_000 : 6_000)
@@ -4306,13 +4381,12 @@ private func skyLightBackgroundClick(
             // Off-screen (-1, -1) primer ticks Chromium's user-activation gate without hitting DOM elements
             if let pDown = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: offScreen, mouseButton: .left),
                let pUp = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: offScreen, mouseButton: .left) {
-                let pts = mach_absolute_time()
-                pDown.timestamp = pts
-                pUp.timestamp = pts + 1_000
                 stampWindowEvent(pDown, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: offScreen, phase: 1, clickState: 1, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
                 stampWindowEvent(pUp, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: offScreen, phase: 2, clickState: 1, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
+                pDown.timestamp = currentCGEventTimestampNs()
                 SkyLightBridge.shared.postEventToPid(pDown, pid: winInfo.pid, attachAuthMessage: false)
                 usleep(2_000)
+                pUp.timestamp = currentCGEventTimestampNs()
                 SkyLightBridge.shared.postEventToPid(pUp, pid: winInfo.pid, attachAuthMessage: false)
                 usleep(75_000)
             }
@@ -4324,13 +4398,12 @@ private func skyLightBackgroundClick(
                   let upEv = CGEvent(mouseEventSource: src, mouseType: spec.up, mouseCursorPosition: absPt, mouseButton: spec.btn) else {
                 return false
             }
-            let ts = mach_absolute_time()
-            downEv.timestamp = ts
-            upEv.timestamp = ts + 2_000
             stampWindowEvent(downEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedTarget, phase: 3, clickState: Int64(pairIdx), buttonNumber: spec.btnNum, subtype: 3, clickGroupID: groupID, flags: modifiers)
             stampWindowEvent(upEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedTarget, phase: 3, clickState: Int64(pairIdx), buttonNumber: spec.btnNum, subtype: 3, clickGroupID: groupID, flags: modifiers)
+            downEv.timestamp = currentCGEventTimestampNs()
             SkyLightBridge.shared.postEventToPid(downEv, pid: winInfo.pid, attachAuthMessage: false)
             usleep(sendPrimer ? 20_000 : 12_000)
+            upEv.timestamp = currentCGEventTimestampNs()
             SkyLightBridge.shared.postEventToPid(upEv, pid: winInfo.pid, attachAuthMessage: false)
             if pairIdx < pairs {
                 usleep(55_000)
@@ -4392,7 +4465,7 @@ private func skyLightBackgroundDrag(
 
     let perform: () -> Bool = {
         if let moveEv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p0, mouseButton: .left) {
-            moveEv.timestamp = mach_absolute_time()
+            moveEv.timestamp = currentCGEventTimestampNs()
             stampWindowEvent(moveEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc(abs: p0, rel: fromRel), phase: 2, clickState: 0, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
             SkyLightBridge.shared.postEventToPid(moveEv, pid: winInfo.pid, attachAuthMessage: false)
             usleep(sendPrimer ? 12_000 : 6_000)
@@ -4400,13 +4473,12 @@ private func skyLightBackgroundDrag(
         if spec.btn == .left && sendPrimer {
             if let pDown = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: offScreen, mouseButton: .left),
                let pUp = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: offScreen, mouseButton: .left) {
-                let pts = mach_absolute_time()
-                pDown.timestamp = pts
-                pUp.timestamp = pts + 1_000
                 stampWindowEvent(pDown, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: offScreen, phase: 1, clickState: 1, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
                 stampWindowEvent(pUp, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: offScreen, phase: 2, clickState: 1, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: modifiers)
+                pDown.timestamp = currentCGEventTimestampNs()
                 SkyLightBridge.shared.postEventToPid(pDown, pid: winInfo.pid, attachAuthMessage: false)
                 usleep(2_000)
+                pUp.timestamp = currentCGEventTimestampNs()
                 SkyLightBridge.shared.postEventToPid(pUp, pid: winInfo.pid, attachAuthMessage: false)
                 usleep(70_000)
             }
@@ -4414,7 +4486,7 @@ private func skyLightBackgroundDrag(
         guard let downEv = CGEvent(mouseEventSource: src, mouseType: spec.down, mouseCursorPosition: p0, mouseButton: spec.btn) else {
             return false
         }
-        downEv.timestamp = mach_absolute_time()
+        downEv.timestamp = currentCGEventTimestampNs()
         stampWindowEvent(downEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc(abs: p0, rel: fromRel), phase: 3, clickState: 1, buttonNumber: spec.btnNum, subtype: 0, clickGroupID: groupID, flags: modifiers)
         SkyLightBridge.shared.postEventToPid(downEv, pid: winInfo.pid, attachAuthMessage: false)
         usleep(isMultiPoint ? 15_000 : 25_000)
@@ -4428,7 +4500,7 @@ private func skyLightBackgroundDrag(
             prevAbs = absPt
             onStep?(absPt)
             if let dragEv = CGEvent(mouseEventSource: src, mouseType: spec.dragged, mouseCursorPosition: absPt, mouseButton: spec.btn) {
-                dragEv.timestamp = mach_absolute_time()
+                dragEv.timestamp = currentCGEventTimestampNs()
                 stampWindowEvent(dragEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc(abs: absPt, rel: relPt), phase: 3, clickState: 1, buttonNumber: spec.btnNum, subtype: 0, clickGroupID: groupID, flags: modifiers)
                 dragEv.setIntegerValueField(.mouseEventDeltaX, value: dx)
                 dragEv.setIntegerValueField(.mouseEventDeltaY, value: dy)
@@ -4440,7 +4512,7 @@ private func skyLightBackgroundDrag(
         guard let upEv = CGEvent(mouseEventSource: src, mouseType: spec.up, mouseCursorPosition: p1, mouseButton: spec.btn) else {
             return false
         }
-        upEv.timestamp = mach_absolute_time()
+        upEv.timestamp = currentCGEventTimestampNs()
         stampWindowEvent(upEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc(abs: p1, rel: toRel), phase: 3, clickState: 1, buttonNumber: spec.btnNum, subtype: 0, clickGroupID: groupID, flags: modifiers)
         SkyLightBridge.shared.postEventToPid(upEv, pid: winInfo.pid, attachAuthMessage: false)
         usleep(isMultiPoint ? 18_000 : 30_000)
@@ -4478,7 +4550,7 @@ private func skyLightBackgroundHover(winInfo: WinInfo, relPoint: CGPoint, matche
     var postedMove = false
     if let src = CGEventSource(stateID: .hidSystemState),
        let moveEv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: absPt, mouseButton: .left) {
-        moveEv.timestamp = mach_absolute_time()
+        moveEv.timestamp = currentCGEventTimestampNs()
         let stampedLoc = SkyLightBridge.shared.isWindowLocationLocal ? relPoint : absPt
         let groupID = Int64(DispatchTime.now().uptimeNanoseconds & 0x7FFF_FFFF)
         stampWindowEvent(moveEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc, phase: 2, clickState: 0, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: [])
@@ -4513,9 +4585,6 @@ private func postKeyChordBackground(winInfo: WinInfo, spec: String, globalHID: B
           let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else {
         return false
     }
-    let ts = mach_absolute_time()
-    down.timestamp = ts
-    up.timestamp = ts + 1000
     // Omit Command on keyUp so non-frontmost Catalyst/AppKit apps do not latch Cmd+key repeats
     down.flags = extraFlags
     up.flags = extraFlags.subtracting(.maskCommand)
@@ -4523,9 +4592,10 @@ private func postKeyChordBackground(winInfo: WinInfo, spec: String, globalHID: B
     let holdUs: useconds_t = clampedHoldMs > 0 ? useconds_t(clampedHoldMs * 1000) : 8_000
 
     if globalHID {
+        down.timestamp = currentCGEventTimestampNs()
         down.post(tap: .cghidEventTap)
         usleep(holdUs)
-        up.timestamp = mach_absolute_time()
+        up.timestamp = currentCGEventTimestampNs()
         up.post(tap: .cghidEventTap)
         return true
     }
@@ -4535,9 +4605,10 @@ private func postKeyChordBackground(winInfo: WinInfo, spec: String, globalHID: B
     let dispatch: () -> Bool = {
         stampKeyboardWindowFields(down, pid: winInfo.pid, windowID: winInfo.windowID)
         stampKeyboardWindowFields(up, pid: winInfo.pid, windowID: winInfo.windowID)
+        down.timestamp = currentCGEventTimestampNs()
         SkyLightBridge.shared.postEventToPid(down, pid: winInfo.pid, attachAuthMessage: attachAuth)
         usleep(holdUs)
-        up.timestamp = mach_absolute_time()
+        up.timestamp = currentCGEventTimestampNs()
         SkyLightBridge.shared.postEventToPid(up, pid: winInfo.pid, attachAuthMessage: attachAuth)
         return true
     }
@@ -4620,20 +4691,21 @@ private func postUnicodeTextBackground(
             isControl = false
         }
         guard let dEv = down, let uEv = up else { return false }
-        let ts = mach_absolute_time()
-        dEv.timestamp = ts
-        uEv.timestamp = ts + 500
         dEv.flags = evFlags
         uEv.flags = evFlags
         if globalHID {
+            dEv.timestamp = currentCGEventTimestampNs()
             dEv.post(tap: .cghidEventTap)
             usleep(holdUs)
+            uEv.timestamp = currentCGEventTimestampNs()
             uEv.post(tap: .cghidEventTap)
         } else {
             stampKeyboardWindowFields(dEv, pid: pid, windowID: windowID)
             stampKeyboardWindowFields(uEv, pid: pid, windowID: windowID)
+            dEv.timestamp = currentCGEventTimestampNs()
             SkyLightBridge.shared.postEventToPid(dEv, pid: pid, attachAuthMessage: true)
             usleep(holdUs)
+            uEv.timestamp = currentCGEventTimestampNs()
             SkyLightBridge.shared.postEventToPid(uEv, pid: pid, attachAuthMessage: true)
         }
         usleep(isControl ? max(gapUs, 18_000) : gapUs)
@@ -4646,7 +4718,7 @@ private func postMouseEventHID(type: CGEventType, button: CGMouseButton, absPoin
           let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: absPoint, mouseButton: button) else {
         return false
     }
-    ev.timestamp = mach_absolute_time()
+    ev.timestamp = currentCGEventTimestampNs()
     ev.flags = flags
     if clickState > 1 {
         ev.setIntegerValueField(.mouseEventClickState, value: clickState)
@@ -5940,6 +6012,13 @@ private func executeBatchActions(
                                 _ = postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false)
                             }
                         }
+                        if !dialogClosedAfter {
+                            // Dismiss orphaned "Go to the folder" sub-sheet and/or NSOpenPanel so the browser window is never left modal-locked
+                            for _ in 0..<2 where hasOpenFileSheet() {
+                                _ = postKeyChordBackground(winInfo: winInfo, spec: "escape", globalHID: true, manageFocus: false)
+                                usleep(140_000)
+                            }
+                        }
                     } else {
                         usleep(320_000)
                     }
@@ -6854,7 +6933,7 @@ private func executeBatchActions(
                         return false
                     }
                     ev.location = absPt
-                    ev.timestamp = mach_absolute_time()
+                    ev.timestamp = currentCGEventTimestampNs()
                     ev.post(tap: .cghidEventTap)
                     return true
                 }
@@ -6877,7 +6956,7 @@ private func executeBatchActions(
                         let stampedLoc = SkyLightBridge.shared.isWindowLocationLocal ? relPt : absPt
                         let groupID = Int64(DispatchTime.now().uptimeNanoseconds & 0x7FFF_FFFF)
                         if let moveEv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: absPt, mouseButton: .left) {
-                            moveEv.timestamp = mach_absolute_time()
+                            moveEv.timestamp = currentCGEventTimestampNs()
                             stampWindowEvent(moveEv, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc, phase: 2, clickState: 0, buttonNumber: 0, subtype: 3, clickGroupID: groupID, flags: [])
                             SkyLightBridge.shared.postEventToPid(moveEv, pid: winInfo.pid, attachAuthMessage: false)
                             usleep(12_000)
@@ -6886,7 +6965,7 @@ private func executeBatchActions(
                             return false
                         }
                         ev.location = absPt
-                        ev.timestamp = mach_absolute_time()
+                        ev.timestamp = currentCGEventTimestampNs()
                         stampWindowEvent(ev, pid: winInfo.pid, windowID: winInfo.windowID, stampedLoc: stampedLoc, phase: nil, clickState: nil, buttonNumber: nil, subtype: nil, clickGroupID: nil, flags: [])
                         SkyLightBridge.shared.postEventToPid(ev, pid: winInfo.pid, attachAuthMessage: false)
                         return true
@@ -7446,7 +7525,8 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
             if let (jpegData, iw, ih, srcKind, outCG) = captureBox.value {
                 if reqCrop == nil {
                     coordSpace = CGSize(width: iw, height: ih)
-                    let checkFlat = wantAX && (entries.isEmpty || entries.allSatisfy({ $0.isTab }))
+                    let lostInner = AXCache.shared.lostNestedPageContent(windowID: wid)
+                    let checkFlat = wantAX && (entries.isEmpty || lostInner || entries.allSatisfy({ $0.isTab }))
                     obsFlatFrame = CaptureManager.shared.recordObservedRoiHash(windowID: wid, cg: outCG, checkFlat: checkFlat)
                 }
                 imgInfo = "image=\(iw)x\(ih) jpeg_bytes=\(jpegData.count) src=\(srcKind)"
@@ -7592,7 +7672,8 @@ private func handleToolCall(name: String, args: [String: Any]) -> [String: Any] 
         let hadMutatingStep = logs.contains { l in
             ((l["ok"] as? Bool) == true) && visualMutatingKinds.contains((l["type"] as? String) ?? "")
         }
-        let zeroContentEntries = entries.isEmpty || (entries.allSatisfy({ $0.isTab }) && prevEntries.contains(where: { !$0.isTab }))
+        let lostInnerPage = AXCache.shared.lostNestedPageContent(windowID: wid)
+        let zeroContentEntries = entries.isEmpty || lostInnerPage || (entries.allSatisfy({ $0.isTab }) && prevEntries.contains(where: { !$0.isTab }))
 
         let needImage = observeAfter && !skipPostObserve && (imagePolicy == "always" || (imagePolicy == "auto" && (entries.count < 3 || zeroContentEntries || hasVisualFailure || hadCanvasDraw)))
 
@@ -8165,6 +8246,28 @@ struct CUAMacOSMain {
                 let cropped = prepareCGImage(bigCG, maxEdge: 1000, exactTargetSize: CGSize(width: 1000, height: 600), crop: CGRect(x: 100, y: 50, width: 320, height: 240))
                 expect(cropped.width == 320 && cropped.height == 240, "prepare_cgimage_crop_before_scale_dims")
             }
+
+            // CGEvent timestamp must use CLOCK_UPTIME_RAW nanoseconds matching NSEvent.timestamp / systemUptime (not 24 MHz mach_absolute_time)
+            if let testEv = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: CGPoint(x: 10, y: 10), mouseButton: .left) {
+                testEv.timestamp = currentCGEventTimestampNs()
+                if let nsEv = NSEvent(cgEvent: testEv) {
+                    let up = ProcessInfo.processInfo.systemUptime
+                    expect(abs(nsEv.timestamp - up) < 0.5, "cgevent_timestamp_matches_system_uptime")
+                } else {
+                    expect(false, "cgevent_to_nsevent_conversion")
+                }
+            }
+
+            // AXCache nested-page loss detection (Vivaldi outer browser.html present while inner page vanished)
+            AXCache.shared.clear(windowID: 998877)
+            expect(!AXCache.shared.lostNestedPageContent(windowID: 998877), "nested_page_initial_false")
+            AXCache.shared.setNestedPageOutcome(windowID: 998877, hasNestedWeb: true, pageContentCount: 12)
+            expect(AXCache.shared.hadNestedWebArea(windowID: 998877), "nested_page_recorded")
+            expect(!AXCache.shared.lostNestedPageContent(windowID: 998877), "nested_page_healthy")
+            AXCache.shared.setNestedPageOutcome(windowID: 998877, hasNestedWeb: false, pageContentCount: 0)
+            expect(AXCache.shared.lostNestedPageContent(windowID: 998877), "nested_page_loss_detected")
+            AXCache.shared.clear(windowID: 998877)
+            expect(!AXCache.shared.hadNestedWebArea(windowID: 998877), "nested_page_cleared")
 
             let payload: [String: Any] = ["ok": failures.isEmpty, "failures": failures]
             if let d = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]),

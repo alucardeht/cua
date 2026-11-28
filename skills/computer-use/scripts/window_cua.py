@@ -3502,7 +3502,9 @@ def _post_macos_key_to_pid(pid: int, key_code: int, modifiers: list = None) -> b
             if flags:
                 cg.CGEventSetFlags(down_ev, flags)
                 cg.CGEventSetFlags(up_ev, flags)
+            _stamp_macos_event_timestamp(cg, down_ev)
             cg.CGEventPostToPid(int(pid), down_ev)
+            _stamp_macos_event_timestamp(cg, up_ev)
             cg.CGEventPostToPid(int(pid), up_ev)
             return True
         finally:
@@ -3555,7 +3557,9 @@ def _post_macos_text_to_pid(pid: int, text: str) -> bool:
                 try:
                     cg.CGEventKeyboardSetUnicodeString(down_ev, len(chunk), arr)
                     cg.CGEventKeyboardSetUnicodeString(up_ev, len(chunk), arr)
+                    _stamp_macos_event_timestamp(cg, down_ev)
                     cg.CGEventPostToPid(int(pid), down_ev)
+                    _stamp_macos_event_timestamp(cg, up_ev)
                     cg.CGEventPostToPid(int(pid), up_ev)
                 finally:
                     cf.CFRelease(down_ev)
@@ -3836,7 +3840,26 @@ def _macos_ax_hit_test_press(pid: int, abs_x: int, abs_y: int) -> bool:
     return False
 
 
+def _macos_event_timestamp_ns() -> int:
+    """Return nanoseconds since boot matching CoreGraphics CGEventTimestamp (CLOCK_UPTIME_RAW)."""
+    clk = getattr(time, "CLOCK_UPTIME_RAW", 8 if sys.platform == "darwin" else None)
+    if clk is not None and hasattr(time, "clock_gettime_ns"):
+        try:
+            return int(time.clock_gettime_ns(clk))
+        except Exception:
+            pass
+    return int(time.monotonic_ns())
+
+
+def _stamp_macos_event_timestamp(cg, ev) -> None:
+    if ev and hasattr(cg, "CGEventSetTimestamp"):
+        cg.CGEventSetTimestamp.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        cg.CGEventSetTimestamp.restype = None
+        cg.CGEventSetTimestamp(ev, _macos_event_timestamp_ns())
+
+
 def _post_cg_mouse_event(cg, pid: int, ev, window_id: int = 0) -> None:
+    _stamp_macos_event_timestamp(cg, ev)
     if pid and int(pid) > 0 and window_id and int(window_id) > 0 and hasattr(cg, "CGEventSetIntegerValueField"):
         cg.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
         cg.CGEventSetIntegerValueField.restype = None

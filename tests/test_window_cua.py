@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -1540,6 +1541,24 @@ class WindowCuaTests(unittest.TestCase):
             window_cua.dispatch_window_action(888, {"type": "drag", "from_x": 5, "from_y": 6, "to_x": 50, "to_y": 60})
         self.assertEqual(drag_calls[0][1].get("pid"), 555)
         self.assertEqual(drag_calls[0][1].get("window_id"), 888)
+
+    def test_macos_event_timestamp_stamps_uptime_nanoseconds(self):
+        ts_calls = []
+
+        class FakeStampCG:
+            def __init__(self):
+                self.CGEventSetTimestamp = lambda ev, ts: ts_calls.append((ev, ts))
+                self.CGEventPostToPid = lambda pid, ev: None
+                self.CGEventPost = lambda tap, ev: None
+
+        cg = FakeStampCG()
+        window_cua._post_cg_mouse_event(cg, 1234, 777, window_id=0)
+        self.assertEqual(len(ts_calls), 1)
+        self.assertEqual(ts_calls[0][0], 777)
+        self.assertGreater(ts_calls[0][1], 0)
+        if sys.platform == "darwin" and hasattr(time, "CLOCK_UPTIME_RAW"):
+            now_ns = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+            self.assertLess(abs(now_ns - ts_calls[0][1]), 500_000_000)
 
 
 if __name__ == "__main__":
