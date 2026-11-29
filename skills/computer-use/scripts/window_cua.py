@@ -1201,12 +1201,12 @@ def validate_actions(actions):
                 entry.update(q_sel)
             normalized.append(_attach_common_step_flags(entry, item))
         elif kind == "key":
-            if "key" in item and item["key"] is not None:
-                key_name = item["key"]
-                if not isinstance(key_name, str) or not 1 <= len(key_name.strip()) <= 64:
+            raw_key = item.get("key") if item.get("key") is not None else item.get("value")
+            if raw_key is not None:
+                if not isinstance(raw_key, str) or not 1 <= len(raw_key.strip()) <= 64:
                     raise ValueError("Key action string must be a non-empty key or chord name")
-                _parse_key_chord(key_name.strip())
-                entry = {"type": "key", "key": key_name.strip()}
+                _parse_key_chord(raw_key.strip())
+                entry = {"type": "key", "key": raw_key.strip()}
             else:
                 code = item.get("code")
                 if type(code) is not int or not 1 <= code <= 255:
@@ -2211,7 +2211,32 @@ def _load_macos_ax_cf():
     }
 
 
-def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: int, win_h: int, max_nodes: int = 1200) -> list:
+def _collect_macos_ax_children(copy_attr, cf, arr_type_id, node, role: str, max_children: int = 200) -> list:
+    attr_order = (
+        ("AXVisibleChildren", "AXChildren", "AXContents")
+        if role in {"AXTable", "AXOutline", "AXList"}
+        else ("AXChildren", "AXVisibleChildren", "AXContents")
+    )
+    for child_attr in attr_order:
+        ch_ref = copy_attr(node, child_attr)
+        if not ch_ref:
+            continue
+        children = []
+        try:
+            if cf.CFGetTypeID(ch_ref) == arr_type_id:
+                c_len = min(int(cf.CFArrayGetCount(ch_ref)), int(max_children))
+                for idx in range(c_len):
+                    c_ptr = cf.CFArrayGetValueAtIndex(ch_ref, idx)
+                    if c_ptr:
+                        children.append(cf.CFRetain(c_ptr))
+        finally:
+            cf.CFRelease(ch_ref)
+        if children:
+            return children
+    return []
+
+
+def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: int, win_h: int, max_nodes: int = 2400) -> list:
     h = _load_macos_ax_cf()
     ax = h["ax"]
     cf = h["cf"]
@@ -2258,11 +2283,12 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
             pass_out = []
             chosen_win = h["pick_target_ax_window"](app_ref, win_x, win_y)
             if chosen_win is not None:
-                queue.append((chosen_win, False, False, 1, False))
+                queue.append((chosen_win, 0, False, 1, False))
             visited = 0
             pruned = 0
+            has_nested_web = False
             while queue and visited < max_nodes and (visited + pruned) < max_nodes * 4:
-                node, in_web, in_tab_strip, tier, parent_tiny = queue.pop(0)
+                node, web_depth, in_tab_strip, tier, parent_tiny = queue.pop(0)
                 try:
                     role = get_str_attr(node, "AXRole")
                     if role in {"AXMenuBar", "AXMenuBarItem"}:
@@ -2283,7 +2309,10 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
                         continue
                     visited += 1
                     node_label_low = (get_str_attr(node, "AXTitle") or get_str_attr(node, "AXDescription")).lower()
-                    now_in_web = in_web or (role == "AXWebArea")
+                    next_web_depth = (web_depth + 1) if role == "AXWebArea" else web_depth
+                    if next_web_depth >= 2:
+                        has_nested_web = True
+                    now_in_web = next_web_depth >= 1
                     now_tab_strip = in_tab_strip or role in BROWSER_TAB_ROLES or (
                         role in {"AXToolbar", "AXTabGroup"} and node_label_low in {"tabs", "tab bar", "panels"}
                     )
@@ -2314,27 +2343,26 @@ def _extract_macos_elements_native_ax(pid: int, win_x: int, win_y: int, win_w: i
                                         "bounds": [max(0, rel_x), max(0, rel_y), bw, bh],
                                         "enabled": enabled,
                                         "in_web_content": now_in_web,
+                                        "web_depth": next_web_depth,
                                         "is_tab_chrome": now_tab_strip,
                                         "content_tier": now_tier,
                                     }
                                 )
-                    for child_attr in ("AXChildren", "AXVisibleChildren", "AXContents"):
-                        ch_ref = copy_attr(node, child_attr)
-                        if ch_ref:
-                            try:
-                                if cf.CFGetTypeID(ch_ref) == h["arr_type_id"]:
-                                    c_len = min(int(cf.CFArrayGetCount(ch_ref)), 200)
-                                    for idx in range(c_len):
-                                        c_ptr = cf.CFArrayGetValueAtIndex(ch_ref, idx)
-                                        if c_ptr and len(queue) + visited < max_nodes * 2:
-                                            queue.append((cf.CFRetain(c_ptr), now_in_web, now_tab_strip, now_tier, is_tiny))
-                            finally:
-                                cf.CFRelease(ch_ref)
+                    children = _collect_macos_ax_children(copy_attr, cf, h["arr_type_id"], node, role, max_children=200)
+                    for c_ptr in children:
+                        if len(queue) + visited < max_nodes * 2:
+                            queue.append((c_ptr, next_web_depth, now_tab_strip, now_tier, is_tiny))
+                        else:
+                            cf.CFRelease(c_ptr)
                 finally:
                     cf.CFRelease(node)
             for leftover in queue:
                 cf.CFRelease(leftover[0])
             queue.clear()
+            if has_nested_web:
+                for elem in pass_out:
+                    if elem.get("web_depth", 0) == 1:
+                        elem["content_tier"] = 3
             return pass_out
 
         out = _walk_once()
@@ -2634,16 +2662,23 @@ def extract_window_elements(
                     break
         pid = int(win_meta.get("pid", window_id)) if win_meta else window_id
         cua_elems = _extract_elements_via_cua_driver(window_id, pid=pid, query=query, cache_dir=cache_dir)
-        if cua_elems is not None:
-            return _filter_and_prioritize_elements(cua_elems, max_elements, query=query, include_chrome=include_chrome)
-        if win_meta is None:
-            return []
+        filtered_cua = (
+            _filter_and_prioritize_elements(cua_elems, max_elements, query=query, include_chrome=include_chrome)
+            if cua_elems is not None
+            else None
+        )
+        sparse_cua = filtered_cua is None or (len(filtered_cua) == 0 if query else len(filtered_cua) < 12)
+        if not sparse_cua or win_meta is None:
+            return filtered_cua or []
         win_x, win_y, win_w, win_h = [int(v) for v in win_meta.get("bounds", [0, 0, 0, 0])]
         try:
             native_elems = _extract_macos_elements_native_ax(pid, win_x, win_y, win_w, win_h)
         except Exception:
             native_elems = []
-        return _filter_and_prioritize_elements(native_elems, max_elements, query=query, include_chrome=include_chrome)
+        filtered_native = _filter_and_prioritize_elements(native_elems, max_elements, query=query, include_chrome=include_chrome)
+        if filtered_cua is not None and len(filtered_cua) >= len(filtered_native):
+            return filtered_cua
+        return filtered_native
 
     cua_elems = _extract_elements_via_cua_driver(window_id, query=query, cache_dir=cache_dir)
     if cua_elems is not None:
@@ -3435,7 +3470,24 @@ def _parse_key_chord(key_spec: str):
         if any(not p for p in parts):
             raise ValueError(f"Malformed key chord: {key_spec}")
     modifiers = []
-    key_token = parts[-1]
+    key_aliases = {
+        "page_up": "pageup",
+        "page-up": "pageup",
+        "page_down": "pagedown",
+        "page-down": "pagedown",
+        "arrow_up": "up",
+        "arrow-up": "up",
+        "arrow_down": "down",
+        "arrow-down": "down",
+        "arrow_left": "left",
+        "arrow-left": "left",
+        "arrow_right": "right",
+        "arrow-right": "right",
+        "back_space": "backspace",
+        "forward_delete": "delete",
+        "forwarddelete": "delete",
+    }
+    key_token = key_aliases.get(parts[-1], parts[-1])
     for mod in parts[:-1]:
         if mod in {"cmd", "command", "meta", "super", "win"}:
             modifiers.append("cmd")

@@ -4749,6 +4749,13 @@ private func isToggleOrTabRole(_ role: String) -> Bool {
     return role == "AXRadioButton" || role == "AXCheckBox" || role == "AXTab"
 }
 
+private func toggleOrTabVerifyTimeoutMs(isTab: Bool, isTier1AX: Bool) -> Int {
+    if isTab {
+        return isTier1AX ? 220 : 340
+    }
+    return isTier1AX ? 140 : 180
+}
+
 private func verifyToggleOrTabChanged(element: AXUIElement, role: String, winInfo: WinInfo, beforeVal: String, beforeSel: Bool, beforeTitle: String, timeoutMs: Int = 140) -> Bool {
     let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
     let isCheckBox = (role == "AXCheckBox")
@@ -6378,7 +6385,7 @@ private func executeBatchActions(
                         let err = AXUIElementPerformAction(m.element, actName as CFString)
                         if err == .success {
                             if checkToggle {
-                                if verifyToggleOrTabChanged(element: m.element, role: m.role, winInfo: winInfo, beforeVal: beforeVal, beforeSel: beforeSel, beforeTitle: beforeWinTitle, timeoutMs: 140) {
+                                if verifyToggleOrTabChanged(element: m.element, role: m.role, winInfo: winInfo, beforeVal: beforeVal, beforeSel: beforeSel, beforeTitle: beforeWinTitle, timeoutMs: toggleOrTabVerifyTimeoutMs(isTab: m.isTab, isTier1AX: true)) {
                                     ok = true
                                     tier = "tier1_ax_verified"
                                 }
@@ -6442,7 +6449,7 @@ private func executeBatchActions(
 
                     if dispatched {
                         if let m = matched, isToggle {
-                            let verified = verifyToggleOrTabChanged(element: m.element, role: m.role, winInfo: winInfo, beforeVal: beforeVal, beforeSel: beforeSel, beforeTitle: beforeTitle, timeoutMs: 180)
+                            let verified = verifyToggleOrTabChanged(element: m.element, role: m.role, winInfo: winInfo, beforeVal: beforeVal, beforeSel: beforeSel, beforeTitle: beforeTitle, timeoutMs: toggleOrTabVerifyTimeoutMs(isTab: m.isTab, isTier1AX: false))
                             ok = verified
                             tier = verified ? "tier3_skylight_bg_verified" : "tier3_skylight_unverified"
                         } else {
@@ -8268,6 +8275,11 @@ struct CUAMacOSMain {
             expect(AXCache.shared.lostNestedPageContent(windowID: 998877), "nested_page_loss_detected")
             AXCache.shared.clear(windowID: 998877)
             expect(!AXCache.shared.hadNestedWebArea(windowID: 998877), "nested_page_cleared")
+
+            expect(toggleOrTabVerifyTimeoutMs(isTab: true, isTier1AX: true) == 220, "tab_verify_timeout_tier1")
+            expect(toggleOrTabVerifyTimeoutMs(isTab: true, isTier1AX: false) == 340, "tab_verify_timeout_tier3")
+            expect(toggleOrTabVerifyTimeoutMs(isTab: false, isTier1AX: true) == 140, "toggle_verify_timeout_tier1")
+            expect(toggleOrTabVerifyTimeoutMs(isTab: false, isTier1AX: false) == 180, "toggle_verify_timeout_tier3")
 
             let payload: [String: Any] = ["ok": failures.isEmpty, "failures": failures]
             if let d = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]),

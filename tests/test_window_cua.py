@@ -1560,6 +1560,84 @@ class WindowCuaTests(unittest.TestCase):
             now_ns = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
             self.assertLess(abs(now_ns - ts_calls[0][1]), 500_000_000)
 
+    def test_key_action_accepts_value_alias_and_underscore_key_names(self):
+        validated = window_cua.validate_actions(
+            [
+                {"type": "key", "value": "cmd+a"},
+                {"type": "key", "value": "page_down"},
+                {"type": "key", "key": "page_up"},
+                {"type": "key", "key": "forward_delete"},
+            ]
+        )
+        self.assertEqual([a["key"] for a in validated], ["cmd+a", "page_down", "page_up", "forward_delete"])
+        self.assertEqual(window_cua._parse_key_chord("page_down"), ([], "pagedown"))
+        self.assertEqual(window_cua._parse_key_chord("cmd+page_up"), (["cmd"], "pageup"))
+        self.assertEqual(window_cua._parse_key_chord("forward_delete"), ([], "delete"))
+        for tok in ("pagedown", "pageup", "delete"):
+            self.assertIn(tok, window_cua.NAMED_KEY_CODES_MACOS)
+            self.assertIn(tok, window_cua.NAMED_KEY_CODES_WINDOWS)
+
+    def test_macos_ax_children_stops_at_first_nonempty_attr(self):
+        queried = []
+        released = []
+
+        class FakeCF:
+            def CFGetTypeID(self, ref):
+                return 7
+
+            def CFArrayGetCount(self, ref):
+                return len(ref)
+
+            def CFArrayGetValueAtIndex(self, ref, idx):
+                return ref[idx]
+
+            def CFRetain(self, ptr):
+                return ptr
+
+            def CFRelease(self, ref):
+                released.append(ref)
+
+        def copy_attr(_node, attr):
+            queried.append(attr)
+            if attr == "AXChildren":
+                return [101, 102]
+            if attr == "AXVisibleChildren":
+                return [201]
+            return [301]
+
+        group_children = window_cua._collect_macos_ax_children(copy_attr, FakeCF(), 7, 1, "AXGroup")
+        self.assertEqual(group_children, [101, 102])
+        self.assertEqual(queried, ["AXChildren"])
+        self.assertEqual(len(released), 1)
+
+        queried.clear()
+        released.clear()
+        table_children = window_cua._collect_macos_ax_children(copy_attr, FakeCF(), 7, 1, "AXTable")
+        self.assertEqual(table_children, [201])
+        self.assertEqual(queried, ["AXVisibleChildren"])
+        self.assertEqual(len(released), 1)
+
+    def test_macos_extract_elements_falls_back_to_native_ax_on_sparse_driver(self):
+        sparse_driver = [
+            {"role": "AXLink", "label": "Apple Ads", "value": "", "bounds": [10, 10, 80, 20], "enabled": True, "in_web_content": True},
+        ]
+        rich_native = [
+            {"role": "AXButton", "label": f"Campaign {i}", "value": "", "bounds": [10, 40 + i * 24, 120, 20], "enabled": True, "in_web_content": True}
+            for i in range(15)
+        ]
+        win_list = [{"window_id": 95, "pid": 1114, "app": "Vivaldi", "bounds": [0, 0, 1400, 900]}]
+        with (
+            patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "list_windows", return_value=win_list),
+            patch.object(window_cua, "_extract_elements_via_cua_driver", return_value=sparse_driver),
+            patch.object(window_cua, "_extract_macos_elements_native_ax", return_value=rich_native),
+        ):
+            elems = window_cua.extract_window_elements(95, max_elements=50)
+            queried = window_cua.extract_window_elements(95, max_elements=50, query="Campaign 7")
+        self.assertEqual(len(elems), 15)
+        self.assertEqual(len(queried), 1)
+        self.assertEqual(queried[0]["label"], "Campaign 7")
+
 
 if __name__ == "__main__":
     unittest.main()
