@@ -894,6 +894,28 @@ class WindowCuaTests(unittest.TestCase):
         self.assertEqual(modern["edit_hwnd"], 805)
         self.assertEqual(modern["ok_hwnd"], 802)
 
+        # Stuck #32770 modal dialog after timeout must be dismissed (IDCANCEL + WM_CLOSE) so the browser is never left modal-locked
+        stuck_posts = []
+
+        class FakeStuckDialogUser32(FakeModernDialogUser32):
+            def PostMessageW(self, hwnd, msg, wp, lp):
+                stuck_posts.append((int(getattr(hwnd, "value", hwnd) or 0), int(msg), int(wp), int(getattr(lp, "value", lp) or 0)))
+                return True
+
+        with (
+            patch.object(window_cua, "attach_interactive_desktop"),
+            patch.object(window_cua.time, "sleep"),
+            patch.object(window_cua.time, "monotonic", side_effect=[0.0, 0.0, 0.2, 0.2, 0.6, 0.6, 2.0]),
+            patch.object(window_cua.ctypes, "WinDLL", FakeStuckDialogUser32, create=True),
+            patch.object(window_cua.ctypes, "windll", create=True) as wdll,
+        ):
+            wdll.user32 = FakeStuckDialogUser32(dialog_pid=1000, owner_hwnd=50)
+            stuck_res = window_cua._select_file_windows(50, str(sample_pdf))
+        self.assertFalse(stuck_res["dialog_closed"])
+        self.assertTrue(stuck_res["orphaned_dialog_dismissed"])
+        self.assertIn((700, window_cua.WM_COMMAND, 2, 0), stuck_posts)
+        self.assertIn((700, window_cua.WM_CLOSE, 0, 0), stuck_posts)
+
     def test_windows_dwm_bounds_mousewheel_screen_coords_drag_button_click_and_unknown_keys(self):
         posted = []
 

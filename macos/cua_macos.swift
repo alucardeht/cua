@@ -1500,7 +1500,7 @@ private func simplifyRole(_ axRole: String, subrole: String = "") -> String {
     case "AXCheckBox": return "checkbox"
     case "AXRadioButton": return "radio"
     case "AXMenuItem": return "menuitem"
-    case "AXPopUpButton": return "combobox"
+    case "AXPopUpButton", "AXMenuButton": return "combobox"
     case "AXTab", "AXTabGroup": return "tab"
     case "AXStaticText": return "text"
     case "AXHeading": return "heading"
@@ -1579,6 +1579,8 @@ private struct AXBatchSnapshot {
     var size: CGSize?
     var enabled: Bool = true
     var selected: Bool = false
+    var hasPopup: Bool = false
+    var hasExpandedAttr: Bool = false
     var children: [AXUIElement] = []
 
     var rect: CGRect? {
@@ -1598,7 +1600,9 @@ private let kBatchAttrNames: CFArray = [
     kAXEnabledAttribute,
     kAXSelectedAttribute,
     "AXPlaceholderValue",
-    kAXChildrenAttribute
+    kAXChildrenAttribute,
+    "AXHasPopup",
+    "AXExpanded"
 ] as CFArray
 
 private func axRefToString(_ ref: CFTypeRef?) -> String {
@@ -1617,7 +1621,7 @@ private func axRefToBool(_ ref: CFTypeRef?) -> Bool? {
 private func copyAXBatchSnapshot(_ elem: AXUIElement) -> AXBatchSnapshot {
     var valuesRef: CFArray?
     if AXUIElementCopyMultipleAttributeValues(elem, kBatchAttrNames, AXCopyMultipleAttributeOptions(rawValue: 0), &valuesRef) == .success,
-       let arr = valuesRef as? [AnyObject], arr.count >= 11 {
+       let arr = valuesRef as? [AnyObject], arr.count >= 13 {
         var snap = AXBatchSnapshot()
         snap.role = axRefToString(unwrapAXValueIfValid(arr[0]))
         snap.subrole = axRefToString(unwrapAXValueIfValid(arr[1]))
@@ -1642,6 +1646,8 @@ private func copyAXBatchSnapshot(_ elem: AXUIElement) -> AXBatchSnapshot {
         if let ch = unwrapAXValueIfValid(arr[10]) as? [AXUIElement] {
             snap.children = ch
         }
+        snap.hasPopup = axRefToBool(unwrapAXValueIfValid(arr[11])) ?? false
+        snap.hasExpandedAttr = (unwrapAXValueIfValid(arr[12]) != nil)
         return snap
     }
 
@@ -1659,6 +1665,8 @@ private func copyAXBatchSnapshot(_ elem: AXUIElement) -> AXBatchSnapshot {
     snap.selected = copyAXBool(elem, kAXSelectedAttribute) ?? false
     snap.placeholder = copyAXString(elem, "AXPlaceholderValue")
     snap.children = (copyAXAttr(elem, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    snap.hasPopup = copyAXBool(elem, "AXHasPopup") ?? false
+    snap.hasExpandedAttr = (copyAXAttr(elem, "AXExpanded") != nil)
     return snap
 }
 
@@ -1731,7 +1739,7 @@ private func keyWindowID(forPID pid: Int32) -> UInt32? {
 
 private let interactiveRoles: Set<String> = [
     "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXLink",
-    "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXTab",
+    "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXMenuButton", "AXTab",
     "AXMenuItem", "AXSlider", "AXDisclosureTriangle", "AXSegmentedControl",
     "AXStaticText", "AXHeading"
 ]
@@ -1745,10 +1753,16 @@ private let containerRoles: Set<String> = [
 
 private let primaryInteractiveRoles: Set<String> = [
     "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXLink",
-    "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXTab",
+    "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXMenuButton", "AXTab",
     "AXMenuItem", "AXSlider", "AXDisclosureTriangle", "AXSegmentedControl",
     "AXHeading"
 ]
+
+private func isCustomWebDropdownTrigger(role: String, inWebArea: Bool, hasPopup: Bool, hasExpandedAttr: Bool, size: CGSize) -> Bool {
+    guard inWebArea && (role == "AXGroup" || role == "AXGenericElement") else { return false }
+    guard hasPopup || hasExpandedAttr else { return false }
+    return size.width >= 24 && size.width <= 460 && size.height >= 16 && size.height <= 64
+}
 
 private func isEditableNestedWebArea(node: AXUIElement, snap: AXBatchSnapshot, inWebArea: Bool, webDepth: Int, winBounds: CGRect) -> Bool {
     guard inWebArea && snap.role == "AXWebArea" && webDepth >= 2 else { return false }
@@ -1773,6 +1787,8 @@ private func extractElementIfUseful(node: AXUIElement, snap: AXBatchSnapshot, wi
     var role = snap.role
     if role == "AXWebArea" && isEditableNestedWebArea(node: node, snap: snap, inWebArea: inWebArea, webDepth: webDepth, winBounds: winInfo.bounds) {
         role = "AXTextArea"
+    } else if let sz = snap.size, isCustomWebDropdownTrigger(role: role, inWebArea: inWebArea, hasPopup: snap.hasPopup, hasExpandedAttr: snap.hasExpandedAttr, size: sz) {
+        role = "AXComboBox"
     }
     guard !containerRoles.contains(role), let r = snap.rect else {
         return nil
@@ -4789,7 +4805,7 @@ private func verifyToggleOrTabChanged(element: AXUIElement, role: String, winInf
 
 private let hitTestClickableRoles: Set<String> = [
     "AXButton", "AXLink", "AXMenuItem", "AXTab", "AXCheckBox",
-    "AXRadioButton", "AXPopUpButton", "AXDisclosureTriangle", "AXSegmentedControl"
+    "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle", "AXSegmentedControl"
 ]
 
 private func performAXHitTestPress(winInfo: WinInfo, absX: CGFloat, absY: CGFloat, actionName: String = "AXPress") -> (ok: Bool, tier: String) {
@@ -5122,6 +5138,23 @@ private func anyHIDIdleSeconds() -> Double {
     return recentPhysicalUserInputSeconds()
 }
 
+private func shouldHoldForegroundAfterStep(actions: [[String: Any]], currentIndex: Int, allowActivate: Bool) -> Bool {
+    guard allowActivate, currentIndex + 1 < actions.count else { return false }
+    for idx in (currentIndex + 1)..<actions.count {
+        let step = actions[idx]
+        let k = (step["click"] is String) ? "click" : ((step["type"] as? String) ?? "").lowercased()
+        let fg = (step["foreground"] as? Bool) ?? false
+        if k == "wait_ms" {
+            let ms = step["ms"] as? Int ?? 200
+            if ms > 1500 { return false }
+            continue
+        }
+        if fg || k == "key" { return true }
+        return false
+    }
+    return false
+}
+
 private func runTier4ForegroundAssist(
     winInfo: WinInfo,
     acquireLocks: Bool = true,
@@ -5356,7 +5389,7 @@ private func findBestSelectOption(entries: [AXElemEntry], optionQuery: String, t
             if CFEqual(item.element, trig.element) { continue }
             let sameBox = abs(item.rect.minX - trig.rect.minX) <= 4 && abs(item.rect.minY - trig.rect.minY) <= 4
                 && abs(item.rect.width - trig.rect.width) <= 4 && abs(item.rect.height - trig.rect.height) <= 4
-            if sameBox && (item.id == trig.id || item.role == trig.role || item.role == "AXComboBox" || item.role == "AXPopUpButton") {
+            if sameBox && (item.id == trig.id || item.role == trig.role || item.role == "AXComboBox" || item.role == "AXPopUpButton" || item.role == "AXMenuButton") {
                 continue
             }
         }
@@ -5631,8 +5664,108 @@ private func executeBatchActions(
         }
     }
 
+    var batchFgActive = false
+    var batchFgHidLock: FileLockHandle? = nil
+    var batchFgPidLock: FileLockHandle? = nil
+    var batchFgPrevPID: Int32? = nil
+    var batchFgOrigCursor: CGPoint? = nil
+    var batchFgLastWarp: CGPoint? = nil
+
+    func releaseBatchForeground(restoreFocusAndCursor: Bool = true) {
+        guard batchFgActive else { return }
+        batchFgActive = false
+        if restoreFocusAndCursor {
+            let userMovedMouse: Bool = {
+                guard let ref = batchFgLastWarp ?? batchFgOrigCursor, let cur = CGEvent(source: nil)?.location else { return false }
+                return hypot(cur.x - ref.x, cur.y - ref.y) > 16.0
+            }()
+            if !userMovedMouse {
+                if let pt = batchFgOrigCursor {
+                    CGWarpMouseCursorPosition(pt)
+                }
+                if let prev = batchFgPrevPID, prev != winInfo.pid {
+                    NSRunningApplication(processIdentifier: prev)?.activate(options: [])
+                    usleep(18_000)
+                    if SkyLightBridge.shared.liveFrontmostPID() != prev {
+                        let prevApp = AXUIElementCreateApplication(prev)
+                        AXUIElementSetMessagingTimeout(prevApp, 0.25)
+                        _ = AXUIElementSetAttributeValue(prevApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                    }
+                }
+            }
+        }
+        batchFgPrevPID = nil
+        batchFgOrigCursor = nil
+        batchFgLastWarp = nil
+        batchFgPidLock?.unlock()
+        batchFgPidLock = nil
+        batchFgHidLock?.unlock()
+        batchFgHidLock = nil
+    }
+
+    func runInBatchForeground(holdAfter: Bool, _ body: () -> Bool) -> (ok: Bool, userActiveAborted: Bool, lockTimedOut: Bool) {
+        if !batchFgActive {
+            releaseBatchFocus()
+            releasePIDLock()
+            guard let hl = ConcurrencyCoordinator.shared.acquireHIDLock(timeoutSec: 15.0) else {
+                return (false, false, true)
+            }
+            guard let pl = ConcurrencyCoordinator.shared.acquirePIDLock(pid: winInfo.pid, timeoutSec: 15.0) else {
+                hl.unlock()
+                return (false, false, true)
+            }
+            let idle = anyHIDIdleSeconds()
+            if idle < 0.35 {
+                usleep(450_000)
+                if anyHIDIdleSeconds() < 0.30 {
+                    pl.unlock()
+                    hl.unlock()
+                    return (false, true, false)
+                }
+            }
+            batchFgHidLock = hl
+            batchFgPidLock = pl
+            batchFgPrevPID = SkyLightBridge.shared.liveFrontmostPID()
+            batchFgOrigCursor = CGEvent(source: nil)?.location
+            batchFgLastWarp = nil
+            batchFgActive = true
+            FocusStealPreventer.shared.disarm(pid: winInfo.pid)
+            if SkyLightBridge.shared.liveFrontmostPID() != winInfo.pid {
+                NSRunningApplication(processIdentifier: winInfo.pid)?.activate(options: [])
+                usleep(35_000)
+                if SkyLightBridge.shared.liveFrontmostPID() != winInfo.pid {
+                    let targetApp = AXUIElementCreateApplication(winInfo.pid)
+                    AXUIElementSetMessagingTimeout(targetApp, 0.25)
+                    _ = AXUIElementSetAttributeValue(targetApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                    usleep(30_000)
+                }
+            }
+            guard SkyLightBridge.shared.liveFrontmostPID() == winInfo.pid else {
+                releaseBatchForeground(restoreFocusAndCursor: true)
+                return (false, false, false)
+            }
+        } else {
+            let userMovedMouse: Bool = {
+                guard let ref = batchFgLastWarp ?? batchFgOrigCursor, let cur = CGEvent(source: nil)?.location else { return false }
+                return hypot(cur.x - ref.x, cur.y - ref.y) > 16.0
+            }()
+            if userMovedMouse || SkyLightBridge.shared.liveFrontmostPID() != winInfo.pid {
+                releaseBatchForeground(restoreFocusAndCursor: false)
+                return (false, true, false)
+            }
+        }
+        let ok = body()
+        batchFgLastWarp = CGEvent(source: nil)?.location
+        usleep(30_000)
+        if !holdAfter {
+            releaseBatchForeground(restoreFocusAndCursor: true)
+        }
+        return (ok, false, false)
+    }
+
     VirtualCursorOverlay.shared.setBatchExecuting(true)
     defer {
+        releaseBatchForeground()
         releaseBatchFocus()
         releasePIDLock()
         VirtualCursorOverlay.shared.setBatchExecuting(false)
@@ -5677,7 +5810,11 @@ private func executeBatchActions(
 
         if kind == "wait_ms" {
             let ms = max(10, min(5000, step["ms"] as? Int ?? 200))
-            if ms > 250 {
+            if batchFgActive {
+                if ms > 1500 || !shouldHoldForegroundAfterStep(actions: actions, currentIndex: stepIdx, allowActivate: allowActivate) {
+                    releaseBatchForeground()
+                }
+            } else if ms > 250 {
                 releaseBatchFocus()
                 releasePIDLock()
             } else {
@@ -5690,6 +5827,7 @@ private func executeBatchActions(
         }
 
         if kind == "wait_text" || kind == "wait_gone" {
+            releaseBatchForeground()
             releaseBatchFocus()
             releasePIDLock()
             let targetQ = (query ?? (step["text"] as? String) ?? (step["value"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5722,6 +5860,7 @@ private func executeBatchActions(
         }
 
         if kind == "wait_change" {
+            releaseBatchForeground()
             releaseBatchFocus()
             releasePIDLock()
             let rawTimeout = (step["timeout_ms"] as? NSNumber)?.intValue ?? (step["ms"] as? NSNumber)?.intValue ?? 2500
@@ -5754,7 +5893,11 @@ private func executeBatchActions(
         }
 
         let stepExplicitFG = (step["foreground"] as? Bool ?? false) && allowActivate
-        if !nonMutatingKinds.contains(kind) && kind != "select_file" && !stepExplicitFG {
+        let stepContinuesFG = batchFgActive && allowActivate && (stepExplicitFG || kind == "key")
+        if !stepContinuesFG && kind != "wait_ms" {
+            releaseBatchForeground()
+        }
+        if !nonMutatingKinds.contains(kind) && kind != "select_file" && !stepExplicitFG && !stepContinuesFG {
             if kind == "key" {
                 let previewKey = step["value"] as? String ?? (step["key"] as? String ?? "")
                 if resolveKeySpec(previewKey) == nil {
@@ -5783,10 +5926,9 @@ private func executeBatchActions(
             }
             var ok = false
             var tier = "tier3_skylight_key"
-            if explicitFG && allowActivate {
-                releaseBatchFocus()
-                releasePIDLock()
-                let res = runTier4ForegroundAssist(winInfo: winInfo) {
+            if (explicitFG || batchFgActive) && allowActivate {
+                let holdAfter = shouldHoldForegroundAfterStep(actions: actions, currentIndex: stepIdx, allowActivate: allowActivate)
+                let res = runInBatchForeground(holdAfter: holdAfter) {
                     postKeyChordBackground(winInfo: winInfo, spec: keySpec, globalHID: true, manageFocus: false, holdMs: holdMs)
                 }
                 ok = res.ok
@@ -6493,12 +6635,11 @@ private func executeBatchActions(
                 }
             } else if explicitFG && allowActivate, let rx = relX, let ry = relY {
                 showClickCursor()
-                releaseBatchFocus()
-                releasePIDLock()
                 let absPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
                 let spec = mouseButtonParams(buttonStr)
                 let pairs = (doubleClick && spec.btn == .left) ? 2 : 1
-                let res = runTier4ForegroundAssist(winInfo: winInfo) {
+                let holdAfter = shouldHoldForegroundAfterStep(actions: actions, currentIndex: stepIdx, allowActivate: allowActivate)
+                let res = runInBatchForeground(holdAfter: holdAfter) {
                     CGWarpMouseCursorPosition(absPt)
                     for pairIdx in 1...pairs {
                         let d = postMouseEventHID(type: spec.down, button: spec.btn, absPoint: absPt, clickState: Int64(pairIdx), flags: modifiers)
@@ -6551,9 +6692,8 @@ private func executeBatchActions(
                     let absVisPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
                     VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: typeTargetBox, effect: .leftClick, fastInBatch: true)
                 }
-                releaseBatchFocus()
-                releasePIDLock()
-                let res = runTier4ForegroundAssist(winInfo: winInfo) {
+                let holdAfter = shouldHoldForegroundAfterStep(actions: actions, currentIndex: stepIdx, allowActivate: allowActivate)
+                let res = runInBatchForeground(holdAfter: holdAfter) {
                     if let rx = relX, let ry = relY {
                         let absPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
                         CGWarpMouseCursorPosition(absPt)
@@ -7861,7 +8001,7 @@ private let mcpToolsSchema: [[String: Any]] = [
                     "type": "array",
                     "items": [
                         "type": "object",
-                        "description": "e.g. {\"type\":\"click\",\"id\":\"e4\"} (optional modifiers, foreground) or {\"type\":\"hover\",\"id\":\"e4\"} or {\"type\":\"select\",\"id\":\"e5\",\"option\":\"Programming\"} or {\"type\":\"select_file\",\"path\":\"/abs/path/file.png\",\"id\":\"e6\"} (optional trigger id/query/x,y; drives native file picker without touching clipboard) or {\"type\":\"type\",\"id\":\"e2\",\"value\":\"hi\",\"submit\":true} (already focuses, clears by default, and verifies text — pass append:true, clear:false, or shift_enter_newlines:true for chats) or {\"type\":\"key\",\"value\":\"cmd+l\",\"hold_ms\":0} or {\"type\":\"scroll\",\"delta\":-5,\"dx\":0} or {\"type\":\"drag\",\"from_x\":100,\"from_y\":200,\"to_x\":300,\"to_y\":200} or {\"type\":\"stroke\",\"points\":[[100,100],[180,140],[220,220]],\"closed\":false} (continuous multi-point path without lifting button; also works on drag.points) or {\"type\":\"wait_text\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_gone\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_change\",\"ms\":2500} or {\"type\":\"wait_ms\",\"ms\":500} or {\"type\":\"capture\",\"crop\":[100,100,640,360],\"label\":\"Step 1\"}"
+                        "description": "e.g. {\"type\":\"click\",\"id\":\"e4\"} (optional modifiers, foreground) or {\"type\":\"hover\",\"id\":\"e4\"} or {\"type\":\"select\",\"id\":\"e5\",\"option\":\"Programming\"} (also accepts query/role or x,y) or {\"type\":\"select_file\",\"path\":\"/abs/path/file.png\",\"id\":\"e6\"} (optional trigger id/query/x,y; drives native file picker without touching clipboard) or {\"type\":\"type\",\"id\":\"e2\",\"value\":\"hi\",\"submit\":true} (already focuses, clears by default, and verifies text — pass append:true, clear:false, or shift_enter_newlines:true for chats) or {\"type\":\"key\",\"value\":\"cmd+l\",\"hold_ms\":0} (optional foreground) or {\"type\":\"scroll\",\"delta\":-5,\"dx\":0} or {\"type\":\"drag\",\"from_x\":100,\"from_y\":200,\"to_x\":300,\"to_y\":200} or {\"type\":\"stroke\",\"points\":[[100,100],[180,140],[220,220]],\"closed\":false} (continuous multi-point path without lifting button; also works on drag.points) or {\"type\":\"wait_text\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_gone\",\"query\":\"Confirm\",\"ms\":2500} or {\"type\":\"wait_change\",\"ms\":2500} or {\"type\":\"wait_ms\",\"ms\":500} or {\"type\":\"capture\",\"crop\":[100,100,640,360],\"label\":\"Step 1\"}"
                     ]
                 ],
                 "observe_after": ["type": "boolean", "description": "Default true"],
@@ -8280,6 +8420,40 @@ struct CUAMacOSMain {
             expect(toggleOrTabVerifyTimeoutMs(isTab: true, isTier1AX: false) == 340, "tab_verify_timeout_tier3")
             expect(toggleOrTabVerifyTimeoutMs(isTab: false, isTier1AX: true) == 140, "toggle_verify_timeout_tier1")
             expect(toggleOrTabVerifyTimeoutMs(isTab: false, isTier1AX: false) == 180, "toggle_verify_timeout_tier3")
+
+            let fgClickChain: [[String: Any]] = [
+                ["type": "click", "x": 100, "y": 100, "foreground": true],
+                ["type": "wait_ms", "ms": 250],
+                ["type": "click", "x": 100, "y": 140, "foreground": true],
+                ["type": "wait_ms", "ms": 400]
+            ]
+            expect(shouldHoldForegroundAfterStep(actions: fgClickChain, currentIndex: 0, allowActivate: true), "fg_hold_before_wait_and_fg_click")
+            expect(shouldHoldForegroundAfterStep(actions: fgClickChain, currentIndex: 1, allowActivate: true), "fg_hold_during_wait_before_fg_click")
+            expect(!shouldHoldForegroundAfterStep(actions: fgClickChain, currentIndex: 2, allowActivate: true), "fg_release_before_trailing_wait")
+            expect(!shouldHoldForegroundAfterStep(actions: fgClickChain, currentIndex: 0, allowActivate: false), "fg_hold_disabled_when_no_activate")
+
+            let fgKeyChain: [[String: Any]] = [
+                ["type": "click", "x": 100, "y": 100, "foreground": true],
+                ["type": "wait_ms", "ms": 250],
+                ["type": "key", "value": "down"],
+                ["type": "key", "value": "return"]
+            ]
+            expect(shouldHoldForegroundAfterStep(actions: fgKeyChain, currentIndex: 0, allowActivate: true), "fg_hold_before_key_chain")
+            expect(shouldHoldForegroundAfterStep(actions: fgKeyChain, currentIndex: 2, allowActivate: true), "fg_hold_between_keys")
+            expect(!shouldHoldForegroundAfterStep(actions: fgKeyChain, currentIndex: 3, allowActivate: true), "fg_release_at_end_of_key_chain")
+
+            let longWaitChain: [[String: Any]] = [
+                ["type": "click", "x": 100, "y": 100, "foreground": true],
+                ["type": "wait_ms", "ms": 2500],
+                ["type": "click", "x": 100, "y": 140, "foreground": true]
+            ]
+            expect(!shouldHoldForegroundAfterStep(actions: longWaitChain, currentIndex: 0, allowActivate: true), "fg_release_before_long_wait")
+
+            expect(isCustomWebDropdownTrigger(role: "AXGroup", inWebArea: true, hasPopup: true, hasExpandedAttr: false, size: CGSize(width: 140, height: 32)), "custom_web_dropdown_haspopup")
+            expect(isCustomWebDropdownTrigger(role: "AXGenericElement", inWebArea: true, hasPopup: false, hasExpandedAttr: true, size: CGSize(width: 140, height: 32)), "custom_web_dropdown_expanded")
+            expect(!isCustomWebDropdownTrigger(role: "AXGroup", inWebArea: true, hasPopup: false, hasExpandedAttr: false, size: CGSize(width: 140, height: 32)), "custom_web_dropdown_reject_plain_div")
+            expect(!isCustomWebDropdownTrigger(role: "AXGroup", inWebArea: true, hasPopup: false, hasExpandedAttr: true, size: CGSize(width: 400, height: 300)), "custom_web_dropdown_reject_tall_accordion")
+            expect(!isCustomWebDropdownTrigger(role: "AXGroup", inWebArea: false, hasPopup: true, hasExpandedAttr: true, size: CGSize(width: 140, height: 32)), "custom_web_dropdown_reject_non_web")
 
             let payload: [String: Any] = ["ok": failures.isEmpty, "failures": failures]
             if let d = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]),

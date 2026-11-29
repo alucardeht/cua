@@ -4156,6 +4156,7 @@ def _select_file_windows(window_id: int, file_path: str) -> dict:
         user32.PostMessageW(target_edit, WM_KEYDOWN, 0x0D, 0)
         user32.PostMessageW(target_edit, WM_KEYUP, 0x0D, 0)
     dialog_closed = True
+    orphaned_dialog_dismissed = False
     is_live_win32 = isinstance(user32, getattr(ctypes, "WinDLL", object))
     if is_live_win32 and hasattr(user32, "IsWindowVisible"):
         dialog_closed = False
@@ -4171,12 +4172,20 @@ def _select_file_windows(window_id: int, file_path: str) -> dict:
                 retried_enter = True
                 user32.PostMessageW(target_edit, WM_KEYDOWN, 0x0D, 0)
                 user32.PostMessageW(target_edit, WM_KEYUP, 0x0D, 0)
+        if not dialog_closed:
+            try:
+                user32.PostMessageW(dlg_handle, WM_COMMAND, 2, 0)
+                user32.PostMessageW(dlg_handle, WM_CLOSE, 0, 0)
+                orphaned_dialog_dismissed = True
+            except Exception:
+                pass
     return {
         "dialog_window_id": dialog_hwnd,
         "edit_hwnd": edit_hwnd,
         "ok_hwnd": ok_hwnd,
         "path": file_path,
         "dialog_closed": dialog_closed,
+        "orphaned_dialog_dismissed": orphaned_dialog_dismissed,
     }
 
 
