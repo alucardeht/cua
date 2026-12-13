@@ -4,13 +4,11 @@ By [Julio Lena](https://quietmage.com) · [@JulioLena](https://x.com/JulioLena)
 
 Local desktop Computer Use MCP server + cross-platform CLI + Agent Skill (zero-dependency native Swift on macOS; lightweight Python stdlib + `Pillow` on Windows and Linux) for operating desktop applications, simulators, and already-open browsers in the background with minimal focus and cursor disruption.
 
-> **Status, Intent & Architecture Notice (Read First)**
+> **Status & Intent Notice (Read First)**
 >
-> This repository is a **reference idea and working proof-of-concept**—not a polished production codebase, and not something I put heavy architectural effort into. The code structure is intentionally rough in places (for example, the macOS engine lives in a single multi-thousand-line Swift file rather than a cleanly factored module hierarchy) because the goal was simply to prove out the OS mechanics quickly, not to showcase software architecture.
+> This repository is a **working open-source reference implementation** of local desktop Computer Use—built to show clearly **what it does and how the OS pieces fit together** (background capture, collapsed-container accessibility pruning, single-dispatch non-interference input tiers, strict readback verification, and occlusion-clipped overlays) so you (or your agent) can either drop it in directly or adapt those mechanics inside your own stack.
 >
-> The real intent is for you (or your agent) to understand **what it does and how the OS pieces fit together**—background capture, collapsed-container accessibility pruning, non-interference input tiers, and occlusion-clipped overlays—and re-implement those ideas cleanly inside your own stack. That said, everything here is tested and usable right now if you just want to drop it in and run it as-is.
->
-> **I do not actively maintain this repository**, and it does **not** mirror everything I keep or continue evolving privately. If future macOS or Windows updates cause OS drift, expect to make localized adjustments or build your own cleaner implementation from these concepts. Fork freely under the MIT license.
+> The macOS Swift engine is modularized under `macos/Sources/` with a single canonical `schema.json` shared with the Windows Python backend, and everything here is tested and usable right now. That said, **I do not guarantee ongoing active maintenance** for every future OS update—if future macOS or Windows releases introduce OS drift, expect to make localized adjustments or fork freely under the MIT license.
 
 ---
 
@@ -39,7 +37,7 @@ bash install.sh
 # bash install.sh --out "$HOME/.local/bin/cua"
 ```
 
-`install.sh` compiles `<REPO_DIR>/bin/cua` with `swiftc -O -parse-as-library`, ad-hoc signs it, and runs `--version` and `--self-check`.
+`install.sh` regenerates `macos/Sources/SchemaEmbedded.swift` from `schema.json`, compiles `macos/Sources/*.swift` into `<REPO_DIR>/bin/cua` with `swiftc -O -parse-as-library`, ad-hoc signs it, and runs `--version` and `--self-check`.
 
 **Windows (PowerShell):**
 
@@ -122,6 +120,9 @@ Notes for adapting to specific agent harnesses:
 
 # Full cross-platform test suite (macOS, Windows, and CLI wrapper)
 python3 -W error -m unittest discover -s tests -p "test_*.py" -v
+
+# Opt-in isolated Chrome live regression suite on macOS (never touches your personal browser)
+CUA_LIVE_BROWSER_TESTS=1 python3 -W error -m unittest tests/test_cua_macos_live_browser.py -v
 ```
 
 Tests requiring a different OS desktop skip automatically when run on the opposite platform.
@@ -130,28 +131,34 @@ Tests requiring a different OS desktop skip automatically when run on the opposi
 
 ## Unified 4-Tool MCP Contract
 
-Both `macos/cua_macos.swift` and `windows/cua_windows_mcp.py` identify as server `"cua"` and expose the same 4 coarse-grained stdio tools (supporting both newline-delimited JSON-RPC and `Content-Length:` LSP-style framing):
+Both `macos/Sources/*.swift` and `windows/cua_windows_mcp.py` derive their tool definitions from the single source of truth [`schema.json`](schema.json), identify as server `"cua"`, and expose the same 4 coarse-grained stdio tools (supporting both newline-delimited JSON-RPC and `Content-Length:` LSP-style framing):
 
 | Tool | Required Args | Optional Args | Purpose |
 |---|---|---|---|
-| `cua_windows` | — | `open_app`, `open_url`, `new_window` (`false`), `agent_id` | Lists visible desktop windows (`wid`, `pid`, `app`, `title`, `rect`, `FOCUSED`, `owner`) or launches an app/URL/dedicated same-profile browser window (auto-cascaded away from sibling leased windows, reporting `new_window_id`) without stealing focus |
-| `cua_observe` | `window_id` | `image` (`true`), `ax` (`true`), `max_edge` (`1280`), `save_path`, `crop` (`[x,y,w,h]`), `agent_id` | Returns cached accessibility elements (`e1..eN`, hoisted tabs, `sel`/`dis` flags, compact `@cx,cy` coords) and an inline base64 JPEG in unified `coord_space` in one turn without blocking other windows |
-| `cua_act` | `window_id`, `actions` | `observe_after` (`true`), `ax_mode` (`"auto"`\|`"diff"`\|`"full"`), `image` (`"auto"`\|`"always"`\|`"never"`), `allow_activate` (`true`), `stop_on_error` (`true`), `settle_ms`, `max_edge`, `collage_path`, `agent_id` | Executes batched background-first actions, serializes same-PID mutations and global Tier 4 HID/file dialogs across concurrent agents via strict-hierarchy locks + shared focus epochs, enforces cooperative `agent_id` window leases (`window_owned_by_other_agent`), guards against manual tab switches (`user_switched_tab`) and concurrent human input (`yielded_user_active`), animates an occlusion-clipped virtual cursor, and returns compact stable-ID AX diffs + conditional JPEG |
+| `cua_windows` | — | `open_app`, `open_url`, `new_window` (`false`), `agent_id` | Lists visible desktop windows (`wid`, `pid`, `app`, `title`, `rect`, `FOCUSED`, `owner`) or launches a validated app/`http(s)`/`about:blank` URL/dedicated same-profile browser window (auto-cascaded away from sibling leased windows, reporting `new_window_id`) without stealing focus |
+| `cua_observe` | `window_id` | `image` (`true`), `ax` (`true`), `max_edge` (`1280`), `save_path`, `crop` (`[x,y,w,h]`), `tabs` (`"compact"`\|`"all"`), `query`, `agent_id` | Returns cached accessibility elements (`e1..eN`, hoisted tabs, `sel`/`dis` flags, compact `@cx,cy` coords, offscreen match hints when `query` is set) and an inline base64 JPEG in unified `coord_space` in one turn without blocking other windows, with fail-fast symlink-safe atomic `save_path` |
+| `cua_act` | `window_id`, `actions` | `observe_after` (`true`), `ax_mode` (`"auto"`\|`"diff"`\|`"full"`), `image` (`"auto"`\|`"always"`\|`"never"`), `allow_activate` (`true`), `stop_on_error` (`true`), `settle_ms`, `max_edge`, `collage_path`, `agent_id` | Executes batched background-first actions, serializes same-PID mutations and global Tier 4 HID/file dialogs across concurrent agents via strict-hierarchy locks + shared focus epochs, enforces cooperative `agent_id` window leases (`window_owned_by_other_agent`), waits for physical keyboard idle and detects mid-typing user keystrokes, enforces strict NBSP-aware readback verification (withholding `Return` on mismatched `submit: true`), guards against manual tab switches (`user_switched_tab`) and concurrent human input (`yielded_user_active`), animates an occlusion-clipped virtual cursor, and returns compact stable-ID AX diffs + conditional JPEG |
 | `cua_close_stream` | — | `window_id`, `agent_id`, `force` (`false`) | Closes active capture streams, clears cached element handles, hides the virtual cursor overlay, and releases window leases for `window_id`, `agent_id`, or unprotected windows (`force: true` tears down all) |
 
 ### Supported `cua_act` Actions
 
-- **Click / Hover / AX Action:** `{"click": "e4"}`, `{"type": "click", "id": "e4"}`, `{"type": "click", "query": "Save", "role": "button", "modifiers": ["cmd"]}`, `{"type": "click", "x": 320, "y": 180, "button": "right", "double": true}`, `{"type": "hover", "id": "e4"}`, `{"type": "ax_action", "id": "e4", "action": "AXScrollToVisible"}`
-- **Type / Set Value:** `{"type": "type", "id": "e2", "value": "Hello", "submit": true}` (focuses, clears by default, verifies full readback; pass `"clear": false`, `"append": true`, or `"shift_enter_newlines": true` for chats where Enter sends)
-- **Dropdown Select:** `{"type": "select", "id": "e5", "option": "Programming"}`
+- **Click / Hover / AX Action:** `{"click": "e4"}`, `{"type": "click", "id": "e4"}`, `{"type": "click", "query": "Save", "role": "button", "modifiers": ["cmd"]}`, `{"type": "click", "x": 320, "y": 180, "button": "right", "double": true}`, `{"type": "hover", "id": "e4"}`, or `{"type": "ax_action", "id": "e4", "action": "AXScrollToVisible"}`
+- **Type / Set Value:** `{"type": "type", "id": "e2", "value": "Hello", "submit": true}` (waits for physical keyboard idle, focuses, clears by default, detects mid-typing interference, verifies strict readback with `diff_at=` diagnostics and redacts secrets, and withholds `Return` on `submit: true` if readback mismatches; pass `"clear": false`, `"append": true`, or `"shift_enter_newlines": true` for chats where Enter sends)
+- **Dropdown Select:** `{"type": "select", "id": "e5", "option": "Programming"}` (supports custom ARIA comboboxes, SPA portals, and native HTML `<select>` including empty initial `<option value="">`)
 - **File Picker Select:** `{"type": "select_file", "path": "/abs/path/file.png", "id": "e6"}` (optional trigger `id`/`query`/`x`,`y`; verifies dialog open/close and preserves clipboard on macOS)
 - **Keyboard Shortcut / Held Key:** `{"type": "key", "value": "cmd+l"}` (macOS) / `{"type": "key", "value": "ctrl+l"}` (Windows), with optional `"hold_ms": 300` for held game/tool keys
-- **Scroll, Drag & Continuous Stroke:** `{"type": "scroll", "x": 400, "y": 300, "delta": -5, "dx": 0}`, `{"type": "drag", "from_x": 100, "from_y": 200, "to_x": 300, "to_y": 200}` (also supports `from_id`/`from_query`/`to_id`/`to_query` across macOS and Windows), or `{"type": "stroke", "points": [[100, 100], [180, 140], [220, 220]], "closed": false}` (continuous multi-point path without lifting the mouse button; also supported via `drag.points`, with Raw Input / delta movement for 3D viewports and auto-image feedback on canvas apps)
+- **Scroll, Scroll-To, Drag & Continuous Stroke:** `{"type": "scroll", "x": 400, "y": 300, "delta": -5, "dx": 0}`, `{"type": "scroll_to", "query": "Save"}` (handles Chromium 1px edge-clamped offscreen AX rects on macOS), `{"type": "drag", "from_x": 100, "from_y": 200, "to_x": 300, "to_y": 200}` (also supports `from_id`/`from_query`/`to_id`/`to_query` across macOS and Windows), or `{"type": "stroke", "points": [[100, 100], [180, 140], [220, 220]], "curve": "linear", "closed": false}` (continuous multi-point path without lifting the mouse button; also supported via `drag.points`, with Raw Input / delta movement for 3D viewports and auto-image feedback on canvas apps)
 - **Wait & Capture:** `{"type": "wait_text", "query": "Confirm", "ms": 2500}`, `{"type": "wait_gone", "query": "Confirm", "ms": 2500}`, `{"type": "wait_change", "ms": 2500}`, `{"type": "wait_ms", "ms": 250}`, `{"type": "capture", "crop": [100, 100, 640, 360], "label": "Step 1"}` (combine with `collage_path` to stitch frames into one `<= 1536px` grid image)
+
+### Key Reliability & Security Design Notes
+
+- **Single-dispatch web input (no double-clicks on macOS 27+):** Regular web controls dispatch once through SkyLight background input without speculative post-click replay clicks that toggle delayed dropdowns open and shut; Tier 4 / micro-hop escalation stays strictly excluded from browser/web windows while remaining active for non-browser canvas/game apps.
+- **Strict readback & user-keyboard non-interference:** Both backends wait for physical keyboard idle before keyboard-mutating steps, detect user typing mid-input, reject mid-string typos (no fuzzy middle-ignoring pass), normalize rich-text NBSPs, redact password/secret readbacks, and refuse to press `Return` on `submit: true` if readback mismatches.
+- **Hardened host boundaries:** Strict URL/app allowlists (`http://`, `https://`, `about:blank`, no leading `-` flags), full ancestor-chain symlink rejection + atomic writes on `.png`/`.jpg`/`.jpeg` outputs, lock-safe coordination state writes, `CFGetTypeID`-checked macOS AX/CG casts with zero `as!` force-casts, and `_cli_inspect` gated strictly behind `--cli-bridge`.
 
 ### When to Use the CLI (`skills/computer-use/scripts/window_cua.py`)
 
-Use the MCP server for interactive observe/act loops. Use `window_cua.py` for H.264 `.mp4` recording (`batch-act --record-mp4`), gridded visual scout sheets or contact sheets, native OS file dialogs (`select-file`), file-explorer reveal (`open-path --select`), `.tmp/validation/` cleanup (`clean-validation`), Linux desktops, or environments without MCP support.
+Use the MCP server for interactive observe/act loops. On macOS, `window_cua.py` delegates background `inspect-window`, `batch-act`, and `select-file` actions to the compiled `bin/cua` binary via `_macos_native_client.py` (`--mcp --cli-bridge`), supporting `--agent-id` / `CUA_AGENT_ID` lease sharing and full conflict reporting. Use `window_cua.py` for H.264 `.mp4` recording (`batch-act --record-mp4`), gridded visual scout sheets or contact sheets, native OS file dialogs (`select-file --query`), file-explorer reveal (`open-path --select`), `.tmp/validation/` cleanup (`clean-validation`), Linux desktops, or environments without MCP support.
 
 ---
 
@@ -159,22 +166,28 @@ Use the MCP server for interactive observe/act loops. Use `window_cua.py` for H.
 
 ```text
 .
+├── schema.json                         # Canonical 4-tool MCP JSON schema shared by macOS Swift and Windows Python
 ├── install.sh                          # macOS Swift compiler + self-check + optional MCP config merger
 ├── install.ps1                         # Windows Python/Pillow verifier + self-check + optional MCP config merger
 ├── macos/
-│   ├── build.sh                        # Builds ./bin/cua (or $1) with swiftc -O and ad-hoc codesign
-│   └── cua_macos.swift                 # Zero-dependency Swift native engine + stdio MCP server
+│   ├── build.sh                        # Regenerates SchemaEmbedded.swift from schema.json and builds ./bin/cua with swiftc -O
+│   └── Sources/                        # Modular zero-dependency Swift 6 engine (SkyLightBridge, CaptureManager, AXHelpers,
+│                                       #   AXCache, AXWalker, ConcurrencyCoordinator, VirtualCursorOverlay, InputPrimitives,
+│                                       #   ActionDispatcher, MCPServer, SchemaEmbedded, Main)
 ├── windows/
-│   ├── cua_windows_mcp.py              # Python stdio MCP server reusing window_cua.py
-│   ├── uia_worker.ps1                  # Persistent DPI-aware PowerShell UI Automation worker
+│   ├── cua_windows_mcp.py              # Python stdio MCP server loading schema.json and validating the window_cua.py Win32 contract
+│   ├── uia_worker.ps1                  # Persistent DPI-aware PowerShell UIA worker (with SPA #root portal rescue)
 │   └── win_*.py                        # Modular coord, capture, cache, UIA, input, SendInput, batch, and overlay engines
 ├── skills/computer-use/
 │   ├── SKILL.md                        # Portable Agent Skill instructions
-│   ├── scripts/window_cua.py           # Cross-platform CLI (macOS, Windows, Linux) + shared Windows engine
+│   ├── scripts/
+│   │   ├── window_cua.py               # Cross-platform CLI (macOS, Windows, Linux) + validated Windows engine
+│   │   └── _macos_native_client.py     # Persistent stdio bridge from window_cua.py to bin/cua (--mcp --cli-bridge)
 │   ├── references/                     # bootstrap.md & os-internals.md
 │   └── templates/                      # Sample scout/record JSON action files
 └── tests/
-    ├── test_cua_macos.py               # Compiled unit tests + live macOS MCP integration tests
+    ├── test_cua_macos.py               # Compiled unit tests, schema parity, security gates, and live macOS MCP integration tests
+    ├── test_cua_macos_live_browser.py  # Opt-in isolated Chrome live regression suite (CUA_LIVE_BROWSER_TESTS=1)
     ├── test_cua_windows.py             # Windows unit + live desktop MCP integration tests
     └── test_window_cua.py              # Cross-platform CLI unit tests
 ```
@@ -186,9 +199,9 @@ Use the MCP server for interactive observe/act loops. Use `window_cua.py` for H.
 Everything runs locally with **zero external APIs** (zero dependencies for the native macOS Swift binary; Python's standard library + `Pillow` plus native OS frameworks on Windows and Linux).
 
 - **Windows (`windows/` + `window_cua.py`):** Uses exclusively public, documented Win32, DWM, GDI, and .NET UI Automation APIs (`PrintWindow`, `SendInput`, `PostMessageW`, `AttachThreadInput`, `DwmGetWindowAttribute`, `SetWindowDisplayAffinity`, `UIAutomationClient`). Unlikely to break across Windows updates; note that modern Chromium/Gecko renderers on Windows may ignore unfocused `WM_CHAR`/`WM_KEYDOWN` when not using UIA `ValuePattern`, in which case `allow_activate: true` or a future opt-in CDP/WebDriver BiDi bridge can be added.
-- **macOS (`macos/cua_macos.swift`):** Uses public frameworks (`ScreenCaptureKit`, `ApplicationServices` `AXUIElement`, `CoreGraphics`, `AppKit`, `QuartzCore`) **plus** an optional runtime-loaded bridge (`SkyLightBridge` at the top of `macos/cua_macos.swift`) into Apple's private `/System/Library/PrivateFrameworks/SkyLight.framework` and `_AXUIElementGetWindow` so Tier 3 can deliver background clicks and keystrokes to occluded windows without stealing focus.
+- **macOS (`macos/Sources/`):** Uses public frameworks (`ScreenCaptureKit`, `ApplicationServices` `AXUIElement`, `CoreGraphics`, `AppKit`, `QuartzCore`) **plus** an optional runtime-loaded bridge (`macos/Sources/SkyLightBridge.swift`) into Apple's private `/System/Library/PrivateFrameworks/SkyLight.framework` and `_AXUIElementGetWindow` so Tier 3 can deliver background clicks and keystrokes to occluded windows without stealing focus.
   - Because every private symbol is resolved dynamically via `dlopen`/`dlsym`, if a future macOS version renames or restricts a symbol, the binary still compiles and falls back to public APIs (`ScreenCaptureKit`, `AXUIElement`, `CGEvent.postToPid`, `/usr/sbin/screencapture`, Tier 4 HID-idle-gated assist).
-  - If background focus or keyboard delivery stops working on a future macOS release, inspect `SkyLightBridge` (lines 1–330 of `macos/cua_macos.swift`): specifically `focusRecord`/`makeKeyWindowRecord` (`SLPSPostEventRecordTo`), `SLSEventAuthenticationMessage` + `extractEventRecord` `CGEvent` struct offsets, `isWindowLocationLocal` (`CGEventSetWindowLocation` coordinate convention), and private `CGEvent` integer fields `40`, `51`, `58`, `91`, `92`.
+  - If background focus or keyboard delivery stops working on a future macOS release, inspect `macos/Sources/SkyLightBridge.swift`: specifically `focusRecord`/`makeKeyWindowRecord` (`SLPSPostEventRecordTo`), `SLEventPostToPid`, `isWindowLocationLocal` (`CGEventSetWindowLocation` coordinate convention for macOS 27+), and private `CGEvent` integer fields `40`, `51`, `58`, `91`, `92`. Unsafe raw `CGEvent` memory-offset probing (`SLSEventAuthenticationMessage`) was removed after confirming `SLEventPostToPid` delivers background web input cleanly on macOS 27+ without it.
 
 ---
 

@@ -5,10 +5,71 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw
+
+_ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+
+
+def validate_safe_image_output_path(raw_path: str) -> Path:
+    cleaned = str(raw_path or "").strip()
+    if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise ValueError("Image output path must not be empty or contain control characters")
+    candidate = Path(cleaned).expanduser()
+    ext = candidate.suffix.lower()
+    if ext not in _ALLOWED_IMAGE_EXTENSIONS:
+        raise ValueError(f"Unsupported image extension {ext!r}; only .png, .jpg, and .jpeg are allowed")
+    try:
+        st = os.lstat(candidate)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError("Image output path must not be a symlink or special file")
+    except FileNotFoundError:
+        pass
+    probe = candidate.parent
+    while str(probe) and probe != probe.parent:
+        try:
+            pst = os.lstat(probe)
+            if stat.S_ISLNK(pst.st_mode):
+                p_str = str(probe)
+                if p_str not in {"/tmp", "/var", "/var/tmp", "/etc"}:
+                    raise ValueError("Image output parent directory must not be a symlink")
+            elif not stat.S_ISDIR(pst.st_mode):
+                raise ValueError("Image output parent path is not a directory")
+        except FileNotFoundError:
+            pass
+        probe = probe.parent
+    return candidate.resolve(strict=False)
+
+
+def save_image_atomic(img: Image.Image, raw_path: str, quality: int = 85) -> Path:
+    dest = validate_safe_image_output_path(raw_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        st = os.lstat(dest)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError("Refusing to overwrite symlink or non-regular file")
+    except FileNotFoundError:
+        pass
+    ext = dest.suffix.lower()
+    tmp = dest.parent / f".cua_img_{os.getpid()}_{hashlib.sha256(str(dest).encode('utf-8')).hexdigest()[:8]}{ext}"
+    try:
+        if ext == ".png":
+            img.save(tmp, format="PNG")
+        else:
+            rgb = img if img.mode == "RGB" else img.convert("RGB")
+            rgb.save(tmp, format="JPEG", quality=quality, optimize=True)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return dest
 
 
 def compute_coord_space(bounds: list[int], max_edge: int) -> tuple[int, int]:
@@ -170,13 +231,7 @@ def capture_jpeg_and_digest(
     is_flat = _is_uniform_flat_gray64(gray64)
     saved_resolved: str | None = None
     if save_path:
-        dest = Path(save_path).expanduser().resolve()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.suffix.lower() == ".png":
-            img.save(dest, format="PNG")
-        else:
-            rgb.save(dest, format="JPEG", quality=85, optimize=True)
-        saved_resolved = str(dest)
+        saved_resolved = str(save_image_atomic(img if Path(save_path).suffix.lower() == ".png" else rgb, save_path, quality=85))
     return (encode_pil_to_jpeg(rgb, quality=72), out_w, out_h, "printwindow", saved_resolved, visual_digest, is_flat)
 
 

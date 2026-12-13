@@ -183,13 +183,80 @@ class LiveMacOSMcpIntegrationTests(unittest.TestCase):
                     self.assertLessEqual(col_im.width, 1536)
                     self.assertGreater(col_im.width, 320)
 
-            # Schema parity check for ax_mode, smart wait actions, and multi-agent concurrency params
+            # Schema parity check: tools/list must match canonical mcp/cua/schema.json byte-for-byte
+            canonical_schema = json.loads((REPO_ROOT / "schema.json").read_text(encoding="utf-8"))
+            self.assertEqual(tools_resp["result"]["tools"], canonical_schema)
             by_name = {t["name"]: t for t in tools_resp["result"]["tools"]}
             cua_act_schema = by_name["cua_act"]
             self.assertEqual(cua_act_schema["inputSchema"]["properties"]["ax_mode"]["enum"], ["auto", "diff", "full"])
+            action_items = cua_act_schema["inputSchema"]["properties"]["actions"]["items"]
+            self.assertIn("properties", action_items)
+            self.assertIn("scroll_to", action_items["properties"]["type"]["enum"])
+            self.assertIn("tabs", by_name["cua_observe"]["inputSchema"]["properties"])
+            self.assertIn("query", by_name["cua_observe"]["inputSchema"]["properties"])
             for tool_name in ("cua_windows", "cua_observe", "cua_act", "cua_close_stream"):
                 self.assertIn("agent_id", by_name[tool_name]["inputSchema"]["properties"])
             self.assertIn("force", by_name["cua_close_stream"]["inputSchema"]["properties"])
+
+            # Security gates on public --mcp:
+            # 1. _cli_inspect must be rejected without --cli-bridge
+            denied_cli = self._rpc(proc, 6001, "tools/call", {
+                "name": "_cli_inspect",
+                "arguments": {"window_id": wid},
+            })
+            self.assertTrue(denied_cli["result"]["isError"])
+
+            # 2. Unsafe open_url / open_app schemes & flags must be rejected with isError=True
+            for idx_u, bad_args in enumerate(
+                [
+                    {"open_url": "javascript:alert(1)"},
+                    {"open_url": "file:///etc/passwd"},
+                    {"open_url": "-a"},
+                    {"open_app": "-n"},
+                ],
+                start=6002,
+            ):
+                bad_open = self._rpc(proc, idx_u, "tools/call", {"name": "cua_windows", "arguments": bad_args})
+                self.assertTrue(bad_open["result"]["isError"], f"Expected isError for {bad_args}: {bad_open}")
+
+            # 3. Unsafe save_path (.sh and symlink) must be rejected cleanly without writing target
+            with tempfile.TemporaryDirectory() as tmp_sec:
+                bad_sh = Path(tmp_sec) / "evil.sh"
+                obs_sh = self._rpc(proc, 6010, "tools/call", {
+                    "name": "cua_observe",
+                    "arguments": {"window_id": wid, "image": True, "ax": False, "save_path": str(bad_sh)},
+                })
+                self.assertTrue(obs_sh["result"]["isError"])
+                self.assertFalse(bad_sh.exists())
+
+                real_png = Path(tmp_sec) / "real.png"
+                real_png.write_bytes(b"sentinel")
+                sym_png = Path(tmp_sec) / "link.png"
+                sym_png.symlink_to(real_png)
+                obs_sym = self._rpc(proc, 6011, "tools/call", {
+                    "name": "cua_observe",
+                    "arguments": {"window_id": wid, "image": True, "ax": False, "save_path": str(sym_png)},
+                })
+                self.assertTrue(obs_sym["result"]["isError"])
+                self.assertEqual(real_png.read_bytes(), b"sentinel")
+
+            # Non-mutating observe query filter and scroll_to missing-target check
+            obs_q = self._rpc(proc, 601, "tools/call", {
+                "name": "cua_observe",
+                "arguments": {"window_id": wid, "image": False, "tabs": "compact", "query": "__CUA_NoMatchQuery__"},
+            })
+            self.assertIn("no in-view matches", obs_q["result"]["content"][0]["text"])
+            bad_st = self._rpc(proc, 602, "tools/call", {
+                "name": "cua_act",
+                "arguments": {
+                    "window_id": wid,
+                    "actions": [{"type": "scroll_to", "query": "__CUA_NoSuchScrollTarget__"}],
+                    "observe_after": False,
+                    "image": "never",
+                    "settle_ms": 0,
+                },
+            })
+            self.assertIn("tier=target_not_found", bad_st["result"]["content"][0]["text"])
 
             # Safe non-mutating check for compact AX diff and wait_gone when element absent
             diff_act = self._rpc(proc, 7, "tools/call", {

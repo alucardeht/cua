@@ -17,7 +17,7 @@ ROLE_ALIASES: dict[str, set[str]] = {
     "link": {"link", "hyperlink"},
     "checkbox": {"checkbox", "checkbutton"},
     "radio": {"radio", "radiobutton"},
-    "combobox": {"combobox", "popupbutton", "dropdown"},
+    "combobox": {"combobox", "popupbutton", "menubutton", "dropdown"},
     "menuitem": {"menuitem"},
     "tab": {"tab", "tabitem"},
     "text": {"text", "statictext", "heading"},
@@ -35,6 +35,7 @@ _SIMPLIFIED_ROLES: dict[str, str] = {
     "radiobutton": "radio",
     "menuitem": "menuitem",
     "combobox": "combobox",
+    "menubutton": "combobox",
     "tab": "tab",
     "tabitem": "tab",
     "text": "text",
@@ -315,10 +316,10 @@ class ElementCache:
         if query is not None and query.strip():
             q = query.strip().lower()
 
-            def _search(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+            def _search(pool: list[dict[str, Any]], effective_role: str | None) -> dict[str, Any] | None:
                 scored: list[tuple[int, int, dict[str, Any]]] = []
                 for idx, item in enumerate(pool):
-                    if not self._role_matches(item, role):
+                    if not self._role_matches(item, effective_role):
                         continue
                     lbl = item["label"].strip().lower()
                     val = item["value"].strip().lower()
@@ -348,11 +349,16 @@ class ElementCache:
                 pick = int(nth) if 0 <= int(nth) < len(scored) else 0
                 return scored[pick][2]
 
-            hit = _search(entries)
+            hit = _search(entries, role)
             if hit is not None:
                 return hit
-            if extra_tabs and (not role or role.strip().lower() == "tab"):
-                return _search(extra_tabs)
+            role_low = (role or "").strip().lower()
+            if role_low == "button":
+                popup_hit = _search(entries, "combobox")
+                if popup_hit is not None:
+                    return popup_hit
+            if extra_tabs and (not role_low or role_low == "tab"):
+                return _search(extra_tabs, role)
             return None
         if role is not None and role.strip():
             pool = extra_tabs if (role.strip().lower() == "tab" and extra_tabs) else entries
@@ -361,6 +367,76 @@ class ElementCache:
                 safe_idx = max(0, min(int(nth), len(role_matches) - 1))
                 return role_matches[safe_idx]
         return None
+
+    def closest_matches(
+        self, window_id: int, query: str, role: str | None = None, limit: int = 3
+    ) -> list[str]:
+        q_norm = (query or "").strip().lower()
+        if not q_norm or limit <= 0:
+            return []
+        q_tokens = {t for t in _TOKEN_SPLIT_RE.split(q_norm) if len(t) >= 2}
+        wid = int(window_id)
+        with self._lock:
+            entries = list(self._by_window.get(wid, []))
+            extra_tabs = list(self._all_tabs.get(wid, []))
+        def _run_search(filter_role: str | None) -> list[str]:
+            fr_low = (filter_role or "").strip().lower()
+            pool = extra_tabs if (fr_low == "tab" and extra_tabs) else entries
+            seen: set[str] = set()
+            scored: list[tuple[int, int, str]] = []
+            for idx, item in enumerate(pool):
+                if filter_role and not self._role_matches(item, filter_role):
+                    continue
+                raw_txt = (item.get("label") or item.get("value") or "").strip()
+                if not raw_txt:
+                    continue
+                low = raw_txt.lower()
+                score = 0
+                if q_norm in low or low in q_norm:
+                    score += 60
+                if q_tokens:
+                    item_tokens = {t for t in _TOKEN_SPLIT_RE.split(low) if len(t) >= 2}
+                    for qt in q_tokens:
+                        if qt in item_tokens:
+                            score += 20
+                        elif any(qt in it or it in qt for it in item_tokens):
+                            score += 10
+                if score <= 0:
+                    continue
+                norm_r = str(item.get("norm_role") or simplify_role(item.get("role", ""), is_tab=bool(item.get("is_tab"))))
+                if norm_r not in {"text", "heading"}:
+                    score += 6
+                eid = str(item.get("id") or "")
+                desc = f'{eid + " " if eid else ""}{norm_r} "{raw_txt[:48]}"'
+                if desc not in seen:
+                    seen.add(desc)
+                    scored.append((score, -idx, desc))
+            scored.sort(reverse=True)
+            return [d for _, _, d in scored[:limit]]
+
+        strict = _run_search(role)
+        if strict or not (role and role.strip()):
+            return strict
+        return _run_search(None)
+
+
+def extract_url_candidate(entries: list[dict[str, Any]]) -> str | None:
+    for item in entries:
+        norm_r = str(item.get("norm_role") or simplify_role(item.get("role", ""), is_tab=bool(item.get("is_tab"))))
+        if norm_r not in {"input", "combobox"}:
+            continue
+        b = item.get("bounds") or [0, 0, 0, 0]
+        if len(b) >= 2 and int(b[1]) >= 120:
+            continue
+        raw = str(item.get("value") or "").replace("\n", " ").replace('"', "").strip()
+        if not raw or " " in raw:
+            continue
+        low = raw.lower()
+        has_scheme = low.startswith(("http://", "https://", "file://", "chrome://", "edge://", "vivaldi://", "about:"))
+        looks_host = low.startswith("localhost") or ("." in raw and not raw.startswith(".") and not raw.endswith("."))
+        if has_scheme or looks_host:
+            return raw[:120]
+    return None
 
 
 def _format_single_ax_entry(

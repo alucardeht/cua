@@ -8,7 +8,6 @@ import os
 import plistlib
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -17,6 +16,22 @@ import time
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _macos_native_client import (  # noqa: E402
+    NativeMacOSCuaClient as _NativeMacOSCuaClient,
+    close_native_macos_cua_client as _close_native_macos_cua_client,
+    find_native_macos_cua_bin as _find_native_macos_cua_bin_impl,
+    format_native_cua_failure,
+    get_active_agent_id,
+    get_native_macos_cua_client as _get_native_macos_cua_client_impl,
+    macos_scroll_delta_to_lines as _macos_scroll_delta_to_lines,
+    scoped_agent_id as _scoped_agent_id,
+    set_active_agent_id,
+)
 
 
 MAX_WINDOW_PIXELS = 16_000_000
@@ -99,6 +114,23 @@ ROLE_MATCH_ALIASES = {
     "menuitem": {"axmenuitem", "menuitem"},
     "tab": {"axtab", "tabitem"},
     "text": {"axstatictext", "axheading", "text"},
+}
+CHROME_TARGET_ROLES = {
+    "tab",
+    "tabitem",
+    "axtab",
+    "axtabgroup",
+    "toolbar",
+    "axtoolbar",
+    "menubar",
+    "axmenubar",
+    "menuitem",
+    "axmenuitem",
+    "window",
+    "axwindow",
+    "addressbar",
+    "searchfield",
+    "axsearchfield",
 }
 VALIDATION_ARTIFACT_SUFFIXES = {
     ".mp4",
@@ -414,199 +446,167 @@ def find_media_tool(name: str):
     return shutil.which(name, path=merged_path)
 
 
-_CUA_DRIVER_CACHE: dict[tuple[str, str, str], str | None] = {}
+def _find_native_macos_cua_bin():
+    return _find_native_macos_cua_bin_impl(platform_fn=current_platform)
 
 
-def _find_cua_driver():
-    if os.environ.get("CUA_DISABLE_DRIVER") == "1":
+def _get_native_macos_cua_client():
+    return _get_native_macos_cua_client_impl(
+        platform_fn=current_platform,
+        find_bin_fn=_find_native_macos_cua_bin,
+    )
+
+
+def _extract_elements_via_native_macos_cua(window_id: int, max_elements: int = DEFAULT_MAX_ELEMENTS):
+    client = _get_native_macos_cua_client()
+    if client is None:
         return None
-    override = os.environ.get("CUA_DRIVER_CMD", "").strip()
-    cache_key = (override, os.environ.get("PATH", ""), os.environ.get("LOCALAPPDATA", ""))
-    if cache_key in _CUA_DRIVER_CACHE:
-        return _CUA_DRIVER_CACHE[cache_key]
-    if override:
-        p = Path(override).expanduser()
-        if p.is_file() and os.access(p, os.X_OK):
-            _CUA_DRIVER_CACHE[cache_key] = str(p)
-            return str(p)
-    found = shutil.which("cua-driver")
-    if found:
-        _CUA_DRIVER_CACHE[cache_key] = found
-        return found
-    home = Path.home()
-    candidates = [
-        home / ".local" / "bin" / ("cua-driver.exe" if os.name == "nt" else "cua-driver"),
-        Path("/Applications/CuaDriver.app/Contents/MacOS/cua-driver"),
-    ]
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            candidates.append(Path(local_app) / "cua-driver" / "cua-driver.exe")
-            candidates.append(Path(local_app) / "Programs" / "cua-driver" / "cua-driver.exe")
-    hermes_tools = home / ".hermes" / "tools"
-    if hermes_tools.is_dir():
-        for d in sorted(hermes_tools.glob("cua-driver-*"), reverse=True):
-            candidates.append(d / ("cua-driver.exe" if os.name == "nt" else "cua-driver"))
-    for cand in candidates:
-        try:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                _CUA_DRIVER_CACHE[cache_key] = str(cand)
-                return str(cand)
-        except OSError:
+    payload = client.inspect_window(window_id, max_elements=max(int(max_elements), 180))
+    if not isinstance(payload, dict):
+        return None
+    raw_elems = payload.get("elements")
+    if not isinstance(raw_elems, list):
+        return None
+    converted = []
+    for el in raw_elems:
+        if not isinstance(el, dict):
             continue
-    _CUA_DRIVER_CACHE[cache_key] = None
-    return None
-
-
-def _cua_socket_path(cache_dir: Path = None) -> Path:
-    base = cache_dir if cache_dir is not None else snapshot_cache_dir()
-    base.mkdir(parents=True, exist_ok=True)
-    return base / "cua-daemon.sock"
-
-
-def _is_unix_socket_alive(sock_path: Path) -> bool:
-    if os.name == "nt" or not sock_path.exists() or sock_path.is_symlink():
-        return False
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(0.35)
-    try:
-        s.connect(str(sock_path))
-        return True
-    except OSError:
-        return False
-    finally:
-        try:
-            s.close()
-        except OSError:
-            pass
-
-
-SESSION_TOOLS = {"get_window_state", "click", "type_text", "set_value", "move_cursor", "press_key", "hotkey", "scroll"}
-
-
-def _cua_call(tool_name: str, args_dict: dict, use_daemon: bool = True, cache_dir: Path = None, timeout: float = 8.0):
-    binary = _find_cua_driver()
-    if not binary:
-        return None
-    env = {**os.environ, "CUA_DRIVER_RS_TELEMETRY_ENABLED": "0"}
-    sock_path = _cua_socket_path(cache_dir)
-    if use_daemon and os.name != "nt":
-        _ensure_cua_daemon(cache_dir=cache_dir)
-    payload = dict(args_dict) if isinstance(args_dict, dict) else {}
-    if tool_name in SESSION_TOOLS and "session" not in payload:
-        payload["session"] = "window-cua"
-    has_sock = os.name != "nt" and _is_unix_socket_alive(sock_path)
-    cmd = [binary, "call", tool_name, json.dumps(payload, ensure_ascii=False)]
-    if has_sock:
-        cmd.extend(["--socket", str(sock_path)])
-    else:
-        cmd.append("--no-permissions-gate")
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-        if res.returncode != 0 and has_sock and tool_name != "start_session" and "start_session" in ((res.stdout or "") + (res.stderr or "")):
-            subprocess.run(
-                [binary, "call", "start_session", json.dumps({"session": payload.get("session", "window-cua")}), "--socket", str(sock_path)],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                env=env,
-            )
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-        if res.returncode != 0 or not res.stdout.strip():
-            return None
-        parsed = json.loads(res.stdout.strip())
-        if not isinstance(parsed, dict):
-            return None
-        if parsed.get("ok") is False or parsed.get("isError") is True or parsed.get("status") == "refused":
-            return None
-        if "result" in parsed and isinstance(parsed["result"], dict):
-            result = parsed["result"]
-            if result.get("isError") or result.get("status") == "refused":
-                return None
-            return result
-        return parsed
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        return None
-
-
-def _ensure_cua_daemon(cache_dir: Path = None) -> bool:
-    if os.name == "nt":
-        return False
-    binary = _find_cua_driver()
-    if not binary:
-        return False
-    sock_path = _cua_socket_path(cache_dir)
-    if _is_unix_socket_alive(sock_path):
-        return True
-    try:
-        if sock_path.exists() and not sock_path.is_symlink():
-            sock_path.unlink(missing_ok=True)
-    except OSError:
-        pass
-    env = {**os.environ, "CUA_DRIVER_RS_TELEMETRY_ENABLED": "0"}
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                "-S",
-                "-c",
-                "import subprocess, sys; subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)",
-                binary,
-                "serve",
-                "--embedded",
-                "--socket",
-                str(sock_path),
-                "--no-permissions-gate",
-                "--dangerously-bypass-approvals",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            timeout=3.0,
-            env=env,
+        bounds = el.get("bounds")
+        if not isinstance(bounds, list) or len(bounds) != 4:
+            continue
+        bx, by, bw, bh = [int(v) for v in bounds]
+        if bw <= 0 or bh <= 0:
+            continue
+        converted.append(
+            {
+                "role": str(el.get("role") or "AXElement"),
+                "label": str(el.get("label") or ""),
+                "value": str(el.get("value") or ""),
+                "bounds": [bx, by, bw, bh],
+                "enabled": bool(el.get("enabled", True)),
+                "selected": bool(el.get("selected", False)),
+                "in_web_content": bool(el.get("in_web_content", False)),
+                "is_tab_chrome": bool(el.get("is_tab", False)),
+                "cua_id": str(el.get("id") or ""),
+            }
         )
-    except (OSError, subprocess.SubprocessError):
+    return converted
+
+
+def _dispatch_macos_via_native_cua(
+    window_id: int,
+    kind: str,
+    action: dict,
+    resolved_elem: dict = None,
+    drag_endpoints: tuple = None,
+) -> bool:
+    client = _get_native_macos_cua_client()
+    if client is None:
         return False
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        if _is_unix_socket_alive(sock_path):
-            _cua_call("start_session", {"session": "window-cua"}, use_daemon=False, cache_dir=cache_dir, timeout=2.0)
-            return True
-        time.sleep(0.05)
-    return False
+    cua_id = str(resolved_elem.get("cua_id") or "").strip() if isinstance(resolved_elem, dict) else ""
+    use_cua_id = bool(cua_id and client.has_inspected(window_id))
+
+    step = None
+    if kind == "click":
+        step = {
+            "type": "click",
+            "button": action.get("button", "left"),
+            "double": bool(action.get("double", False)),
+        }
+        if action.get("hold_ms") is not None:
+            step["hold_ms"] = int(action["hold_ms"])
+        if use_cua_id:
+            step["id"] = cua_id
+        else:
+            step["x"] = int(action["x"])
+            step["y"] = int(action["y"])
+    elif kind == "ax_action":
+        act_name = str(action.get("action") or "AXPress")
+        if act_name in {"AXShowMenu", "performSecondaryAction"}:
+            step = {"type": "click", "button": "right", "double": False}
+            if use_cua_id:
+                step["id"] = cua_id
+            else:
+                step["x"] = int(action["x"])
+                step["y"] = int(action["y"])
+        elif use_cua_id:
+            step = {"type": "ax_action", "id": cua_id, "action": act_name}
+        elif act_name in {"AXScrollToVisible", "AXFocus", "AXRaise"}:
+            return False
+        else:
+            step = {"type": "click", "button": "left", "double": False, "x": int(action["x"]), "y": int(action["y"])}
+    elif kind == "scroll":
+        step = {"type": "scroll", "delta": _macos_scroll_delta_to_lines(int(action["delta"]))}
+        if use_cua_id:
+            step["id"] = cua_id
+        else:
+            step["x"] = int(action["x"])
+            step["y"] = int(action["y"])
+    elif kind == "drag":
+        if drag_endpoints is None:
+            return False
+        fx, fy, tx, ty, steps, hold_ms, button = drag_endpoints
+        step = {
+            "type": "drag",
+            "from_x": int(fx),
+            "from_y": int(fy),
+            "to_x": int(tx),
+            "to_y": int(ty),
+            "button": str(button or "left"),
+            "steps": int(steps),
+            "hold_ms": int(hold_ms),
+        }
+    elif kind == "move":
+        step = {"type": "hover", "x": int(action["x"]), "y": int(action["y"])}
+    elif kind == "set_value":
+        step = {"type": "type", "value": action["value"], "clear": True, "submit": bool(action.get("submit", False))}
+        if use_cua_id:
+            step["id"] = cua_id
+        elif "x" in action and "y" in action:
+            step["x"] = int(action["x"])
+            step["y"] = int(action["y"])
+    elif kind in {"text", "paste"}:
+        step = {"type": "type", "value": action["value"], "clear": False, "append": True}
+        if use_cua_id:
+            step["id"] = cua_id
+        elif "x" in action and "y" in action:
+            step["x"] = int(action["x"])
+            step["y"] = int(action["y"])
+    elif kind == "key":
+        if "key" not in action:
+            return False
+        step = {"type": "key", "value": str(action["key"])}
+        if action.get("hold_ms"):
+            step["hold_ms"] = int(action["hold_ms"])
+    else:
+        return False
+
+    res = client.act(window_id, [step], allow_activate=False)
+    if not isinstance(res, dict):
+        raise ValueError(f"Native macOS cua IPC failed for {kind} on window {window_id}")
+    content = res.get("content")
+    text = str(content[0].get("text") or "") if (isinstance(content, list) and content and isinstance(content[0], dict)) else ""
+    if res.get("isError") or "any_failed=true" in text.lower():
+        detail = format_native_cua_failure(text)
+        raise ValueError(f"Native macOS cua {kind} failed on window {window_id}: {detail}")
+    return True
 
 
-def _window_origin(window_id: int) -> tuple:
+def _window_bounds_tuple(window_id: int) -> tuple:
     try:
         for candidate in _fast_window_metadata_list():
             if int(candidate.get("window_id", 0)) == int(window_id):
                 b = candidate.get("bounds", [0, 0, 0, 0])
-                return (int(b[0]), int(b[1]))
-    except Exception:
+                if len(b) == 4:
+                    return (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
+    except (OSError, ValueError, TypeError):
         pass
-    return (0, 0)
+    return (0, 0, 0, 0)
 
 
-def _move_virtual_cursor(window_id: int, pid: int, rel_x: int, rel_y: int, cache_dir: Path = None) -> bool:
-    if not _find_cua_driver():
-        return False
-    win_x, win_y = _window_origin(window_id)
-    target = {"kind": "window", "window_id": int(window_id)}
-    if pid and int(pid) > 0:
-        target["pid"] = int(pid)
-    res = _cua_call(
-        "move_cursor",
-        {
-            "scope": "window",
-            "x": float(win_x + int(rel_x)),
-            "y": float(win_y + int(rel_y)),
-            "target": target,
-        },
-        use_daemon=(os.name != "nt"),
-        cache_dir=cache_dir,
-        timeout=3.0,
-    )
-    return res is not None
+def _window_origin(window_id: int) -> tuple:
+    bx, by, _, _ = _window_bounds_tuple(window_id)
+    return (bx, by)
 
 
 def _is_ignored_window_owner(owner_or_title: str) -> bool:
@@ -1059,8 +1059,7 @@ def _attach_common_step_flags(entry: dict, item: dict) -> dict:
     if "required" in item and item["required"] is not None:
         if type(item["required"]) is not bool:
             raise ValueError("required flag must be a boolean")
-        if item["required"]:
-            entry["required"] = True
+        entry["required"] = item["required"]
     return entry
 
 
@@ -1333,6 +1332,23 @@ def get_idle_ms():
         output = subprocess.run([executable], capture_output=True, text=True, timeout=5, check=True).stdout.strip()
         return int(output)
     raise ValueError("Idle detection requires xprintidle on Linux")
+
+
+def _get_physical_keyboard_idle_ms():
+    """Return ms since last physical HID keyDown on macOS, or None when unsupported/unavailable."""
+    if current_platform() != "macos":
+        return None
+    try:
+        cg_path = ctypes.util.find_library("CoreGraphics") or "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        cg = ctypes.CDLL(cg_path)
+        cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+        cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+        seconds = float(cg.CGEventSourceSecondsSinceLastEventType(1, 10))
+        if seconds >= 0:
+            return int(seconds * 1000)
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+    return None
 
 
 def _macos_frontmost_pid_native() -> int:
@@ -1845,7 +1861,7 @@ def _filter_and_prioritize_elements(raw_elements: list, max_elements: int, query
         label = str(item.get("label", ""))
         value = str(item.get("value", ""))
         in_web = bool(item.get("in_web_content", False))
-        is_tab_chrome = bool(item.get("is_tab_chrome", False)) or role in BROWSER_TAB_ROLES
+        is_tab_chrome = bool(item.get("is_tab_chrome", False)) or (not in_web and role in BROWSER_TAB_ROLES)
         if has_web_content and not include_chrome and (not in_web or is_tab_chrome):
             continue
         if in_web and q_norm is None and role in {"AXLink", "Hyperlink", "AXImage", "AXGroup"} and not label.strip() and not value.strip():
@@ -1872,203 +1888,16 @@ def _filter_and_prioritize_elements(raw_elements: list, max_elements: int, query
             "center": [bx + max(1, bw) // 2, by + max(1, bh) // 2],
             "enabled": bool(item.get("enabled", True)),
         }
-        for optional_key in ("hwnd", "control_id", "element_token", "runtime_id", "in_web_content", "actions"):
+        for optional_key in ("hwnd", "control_id", "element_token", "runtime_id", "in_web_content", "actions", "cua_id"):
             if optional_key in item and item[optional_key] is not None:
                 entry[optional_key] = item[optional_key]
+        item_is_tab = bool(item.get("is_tab_chrome", False)) or (
+            not bool(item.get("in_web_content", False)) and str(item.get("role", "")) in BROWSER_TAB_ROLES
+        )
+        if item_is_tab:
+            entry["is_tab_chrome"] = True
         indexed.append(entry)
     return indexed
-
-
-def _extract_elements_via_cua_driver(window_id: int, pid: int = None, query: str = None, cache_dir: Path = None):
-    args = {"window_id": int(window_id), "max_elements": MAX_ELEMENTS_LIMIT, "include_screenshot": False}
-    if pid is not None and int(pid) > 0:
-        args["pid"] = int(pid)
-    if isinstance(query, str) and query.strip():
-        args["query"] = query.strip()
-    result = _cua_call("get_window_state", args, use_daemon=True, cache_dir=cache_dir, timeout=6.0)
-    if not isinstance(result, dict):
-        return None
-    structured = result.get("structuredContent") if isinstance(result.get("structuredContent"), dict) else result
-    raw_elems = structured.get("elements")
-    if not isinstance(raw_elems, list):
-        return None
-
-    win_x, win_y, win_w, win_h = 0, 0, 0, 0
-    win_info = structured.get("window") or {}
-    w_bounds = win_info.get("bounds") or structured.get("window_bounds") or {}
-    if isinstance(w_bounds, dict) and (w_bounds.get("w") or w_bounds.get("width")):
-        win_x = int(round(float(w_bounds.get("x", 0) or 0)))
-        win_y = int(round(float(w_bounds.get("y", 0) or 0)))
-        win_w = int(round(float(w_bounds.get("w") or w_bounds.get("width") or 0)))
-        win_h = int(round(float(w_bounds.get("h") or w_bounds.get("height") or 0)))
-
-    by_idx = {}
-    web_area_indices = set()
-    parent_of_web_area = set()
-    child_text_by_parent = {}
-    for el in raw_elems:
-        if not isinstance(el, dict):
-            continue
-        e_idx = el.get("element_index")
-        if e_idx is not None:
-            by_idx[int(e_idx)] = el
-        e_role = str(el.get("role") or "")
-        if e_role == "AXWindow" and win_w <= 0:
-            fr = el.get("frame") or el.get("bounds") or {}
-            if isinstance(fr, dict):
-                win_x = int(round(float(fr.get("x", 0) or 0)))
-                win_y = int(round(float(fr.get("y", 0) or 0)))
-                win_w = int(round(float(fr.get("w") or fr.get("width") or 0)))
-                win_h = int(round(float(fr.get("h") or fr.get("height") or 0)))
-        if e_role == "AXWebArea" and e_idx is not None:
-            web_area_indices.add(int(e_idx))
-        if e_role in {"AXStaticText", "AXHeading", "AXImage"} and el.get("parent_index") is not None:
-            cand = str(el.get("label") or el.get("value") or "").strip()[:96]
-            if cand and cand.lower() != "none":
-                child_text_by_parent.setdefault(int(el["parent_index"]), cand)
-
-    for w_idx in web_area_indices:
-        cur = by_idx.get(w_idx, {}).get("parent_index")
-        seen = set()
-        while cur is not None and int(cur) not in seen:
-            seen.add(int(cur))
-            if int(cur) in web_area_indices:
-                parent_of_web_area.add(int(cur))
-            cur = by_idx.get(int(cur), {}).get("parent_index")
-
-    inner_web_areas = web_area_indices - parent_of_web_area
-
-    def _classify_ancestry(el_dict):
-        e_idx = el_dict.get("element_index")
-        if e_idx is None:
-            return bool(el_dict.get("in_web_content", False)), str(el_dict.get("role", "")) in BROWSER_TAB_ROLES, False, 1
-        in_inner_web = False
-        in_tab_strip = False
-        in_menu_bar = False
-        content_tier = 1
-        cur = int(e_idx)
-        seen = set()
-        while cur is not None and cur not in seen:
-            seen.add(cur)
-            node = by_idx.get(cur)
-            if not isinstance(node, dict):
-                break
-            n_role = str(node.get("role") or "")
-            n_label = str(node.get("label") or "").strip().lower()
-            if cur in inner_web_areas:
-                in_inner_web = True
-            if n_role in {"AXMenuBar", "AXMenuBarItem"}:
-                in_menu_bar = True
-            if n_role in {"AXDialog", "AXSheet", "AXPopover", "AXAlertDialog", "AXLandmarkMain"}:
-                content_tier = 0
-            elif content_tier != 0 and n_role == "AXLandmarkContentInfo":
-                content_tier = 2
-            if n_role in BROWSER_TAB_ROLES or (n_role in {"AXToolbar", "AXTabGroup"} and n_label in {"tabs", "tab bar", "panels"}):
-                in_tab_strip = True
-            p = node.get("parent_index")
-            cur = int(p) if p is not None else None
-        if not inner_web_areas:
-            in_inner_web = bool(el_dict.get("in_web_content", False)) and not in_tab_strip and not in_menu_bar
-        return in_inner_web, in_tab_strip, in_menu_bar, content_tier
-
-    skip_container_roles = {
-        "AXWindow",
-        "AXWebArea",
-        "AXToolbar",
-        "AXTabGroup",
-        "AXSplitter",
-        "AXScrollArea",
-        "AXGroup",
-        "AXList",
-        "AXSection",
-        "AXLandmarkMain",
-        "AXLandmarkNavigation",
-        "AXLandmarkBanner",
-        "AXLandmarkContentInfo",
-        "AXImage",
-        "AXMenuBar",
-        "AXMenuBarItem",
-        "AXMenu",
-    }
-    interactive_roles = {
-        "AXButton",
-        "AXLink",
-        "AXTextField",
-        "AXTextArea",
-        "AXSearchField",
-        "AXCheckBox",
-        "AXRadioButton",
-        "AXPopUpButton",
-        "AXComboBox",
-        "AXMenuButton",
-        "AXMenuItem",
-        "AXTab",
-        "AXSlider",
-        "AXDisclosureTriangle",
-        "Button",
-        "Edit",
-        "ComboBox",
-        "CheckBox",
-        "RadioButton",
-        "Hyperlink",
-        "MenuItem",
-    }
-    q_has_filter = bool(isinstance(query, str) and query.strip())
-    converted = []
-    for el in raw_elems:
-        if not isinstance(el, dict):
-            continue
-        role = str(el.get("role") or "AXElement")
-        if role in skip_container_roles:
-            continue
-        el_actions = list(el.get("actions") or [])
-        is_interactive = role in interactive_roles or ("AXPress" in el_actions and role not in {"AXStaticText", "AXHeading"})
-        if not is_interactive and not q_has_filter:
-            continue
-        raw_box = el.get("bounds") or el.get("frame")
-        if not isinstance(raw_box, dict):
-            continue
-        uses_screen_frame = "frame" in el and "bounds" not in el
-        raw_x = float(raw_box.get("x", 0) or 0)
-        raw_y = float(raw_box.get("y", 0) or 0)
-        rw = int(round(float(raw_box.get("w") or raw_box.get("width") or 0)))
-        rh = int(round(float(raw_box.get("h") or raw_box.get("height") or 0)))
-        if rw <= 2 or rh <= 2:
-            continue
-        rx = int(round(raw_x)) - (win_x if uses_screen_frame else 0)
-        ry = int(round(raw_y)) - (win_y if uses_screen_frame else 0)
-        if win_w > 0 and win_h > 0 and (rx + rw <= 0 or ry + rh <= 0 or rx >= win_w or ry >= win_h):
-            continue
-        label = str(el.get("label") or "").strip()
-        val = str(el.get("value") or "").strip()[:160]
-        if label.lower() == "none":
-            label = ""
-        if val.lower() == "none":
-            val = ""
-        if not label and role in {"AXLink", "AXButton", "AXMenuItem", "AXTab"} and el.get("element_index") is not None:
-            label = child_text_by_parent.get(int(el["element_index"]), "")
-        in_web, is_tab_chrome, in_menu_bar, content_tier = _classify_ancestry(el)
-        if in_menu_bar:
-            continue
-        bx = max(0, rx)
-        by = max(0, ry)
-        if not label and bx <= 80 and by <= 24 and rw <= 18 and rh <= 18:
-            is_tab_chrome = True
-        converted.append(
-            {
-                "role": role,
-                "label": label,
-                "value": val,
-                "bounds": [bx, by, rw, rh],
-                "enabled": bool(el.get("enabled", True)),
-                "element_token": el.get("element_token"),
-                "in_web_content": in_web,
-                "is_tab_chrome": is_tab_chrome,
-                "content_tier": content_tier,
-                "actions": el_actions,
-            }
-        )
-    return converted
 
 
 def _load_macos_ax_cf():
@@ -2578,10 +2407,6 @@ def extract_window_elements(
     plat = current_platform()
 
     if plat == "windows":
-        cua_elems = _extract_elements_via_cua_driver(window_id, query=query, cache_dir=cache_dir)
-        if cua_elems:
-            return _filter_and_prioritize_elements(cua_elems, max_elements, query=query, include_chrome=include_chrome)
-
         user32 = ctypes.windll.user32
         root_hwnd = ctypes.wintypes.HWND(window_id)
         if not user32.IsWindow(root_hwnd):
@@ -2654,35 +2479,25 @@ def extract_window_elements(
         return _filter_and_prioritize_elements(raw_children, max_elements, query=query, include_chrome=include_chrome)
 
     if plat == "macos":
+        native_cua_elems = _extract_elements_via_native_macos_cua(window_id, max_elements=max_elements)
+        if native_cua_elems is not None:
+            return _filter_and_prioritize_elements(native_cua_elems, max_elements, query=query, include_chrome=include_chrome)
         win_meta = None
         for candidate in list_windows():
             if int(candidate.get("window_id", 0)) == window_id or int(candidate.get("pid", 0)) == window_id:
                 win_meta = candidate
                 if int(candidate.get("window_id", 0)) == window_id:
                     break
-        pid = int(win_meta.get("pid", window_id)) if win_meta else window_id
-        cua_elems = _extract_elements_via_cua_driver(window_id, pid=pid, query=query, cache_dir=cache_dir)
-        filtered_cua = (
-            _filter_and_prioritize_elements(cua_elems, max_elements, query=query, include_chrome=include_chrome)
-            if cua_elems is not None
-            else None
-        )
-        sparse_cua = filtered_cua is None or (len(filtered_cua) == 0 if query else len(filtered_cua) < 12)
-        if not sparse_cua or win_meta is None:
-            return filtered_cua or []
+        if win_meta is None:
+            return []
+        pid = int(win_meta.get("pid", window_id))
         win_x, win_y, win_w, win_h = [int(v) for v in win_meta.get("bounds", [0, 0, 0, 0])]
         try:
             native_elems = _extract_macos_elements_native_ax(pid, win_x, win_y, win_w, win_h)
-        except Exception:
+        except (OSError, ValueError, RuntimeError):
             native_elems = []
-        filtered_native = _filter_and_prioritize_elements(native_elems, max_elements, query=query, include_chrome=include_chrome)
-        if filtered_cua is not None and len(filtered_cua) >= len(filtered_native):
-            return filtered_cua
-        return filtered_native
+        return _filter_and_prioritize_elements(native_elems, max_elements, query=query, include_chrome=include_chrome)
 
-    cua_elems = _extract_elements_via_cua_driver(window_id, query=query, cache_dir=cache_dir)
-    if cua_elems is not None:
-        return _filter_and_prioritize_elements(cua_elems, max_elements, query=query, include_chrome=include_chrome)
     return []
 
 
@@ -2724,7 +2539,12 @@ def _role_matches(elem_role: str, wanted_role: str) -> bool:
 
 
 def _score_query_match(elem: dict, q_norm: str, role: str = None, exact: bool = False):
-    if not isinstance(elem, dict) or not _role_matches(elem.get("role", ""), role):
+    if not isinstance(elem, dict):
+        return None
+    role_ok = _role_matches(elem.get("role", ""), role)
+    if not role_ok and role and str(role).strip().lower() == "tab" and bool(elem.get("is_tab_chrome")):
+        role_ok = True
+    if not role_ok:
         return None
     label = str(elem.get("label") or "").strip().lower()
     val = str(elem.get("value") or "").strip().lower()
@@ -2790,8 +2610,14 @@ def resolve_element_by_query(
         eff_wait_ms = 0
     deadline = time.monotonic() + (eff_wait_ms / 1000.0)
     poll_dt = 0.14 if current_platform() == "windows" else 0.10
+    need_chrome = bool(role and str(role).strip().lower() in CHROME_TARGET_ROLES)
     while True:
-        live_elements = _extract_elements_safe(window_id, max_elements=MAX_ELEMENTS_LIMIT, cache_dir=cache_dir)
+        live_elements = _extract_elements_safe(
+            window_id,
+            max_elements=MAX_ELEMENTS_LIMIT,
+            include_chrome=need_chrome,
+            cache_dir=cache_dir,
+        )
         scored = []
         for elem in live_elements:
             score = _score_query_match(elem, q_norm, role=role, exact=exact)
@@ -3072,6 +2898,44 @@ def inspect_window(
     overwrite: bool = False,
     exclude_sweep_paths=None,
     wait_ready_ms: int = 0,
+    agent_id: str = None,
+) -> dict:
+    with _scoped_agent_id(agent_id):
+        return _inspect_window_impl(
+            window_id=window_id,
+            output_path=output_path,
+            mode=mode,
+            max_elements=max_elements,
+            disable_diff=disable_diff,
+            cache_dir=cache_dir,
+            query=query,
+            include_chrome=include_chrome,
+            grid=grid,
+            no_grid=no_grid,
+            sweep_dir=sweep_dir,
+            actions=actions,
+            overwrite=overwrite,
+            exclude_sweep_paths=exclude_sweep_paths,
+            wait_ready_ms=wait_ready_ms,
+        )
+
+
+def _inspect_window_impl(
+    window_id: int,
+    output_path: Path = None,
+    mode: str = "som",
+    max_elements: int = DEFAULT_MAX_ELEMENTS,
+    disable_diff: bool = False,
+    cache_dir: Path = None,
+    query: str = None,
+    include_chrome: bool = False,
+    grid: bool = False,
+    no_grid: bool = False,
+    sweep_dir: Path = None,
+    actions: list = None,
+    overwrite: bool = False,
+    exclude_sweep_paths=None,
+    wait_ready_ms: int = 0,
 ) -> dict:
     attach_interactive_desktop()
     window_id = int(window_id)
@@ -3206,6 +3070,7 @@ def inspect_window(
                 capture_info["coordinate_grid"] = True
 
     focus_after = get_foreground_window()
+    _, _, win_w_meta, win_h_meta = _window_bounds_tuple(window_id)
     result = {
         "window_id": window_id,
         "mode": mode,
@@ -3215,6 +3080,8 @@ def inspect_window(
         "capture": capture_info,
         "focus_preserved": focus_before == focus_after,
     }
+    if win_w_meta > 0 and win_h_meta > 0:
+        result["coord_space"] = [win_w_meta, win_h_meta]
     if sweep_info is not None:
         result["swept_validation"] = sweep_info
     return result
@@ -4196,79 +4063,130 @@ def select_file_in_dialog(
     trigger_x: int = None,
     trigger_y: int = None,
     cache_dir: Path = None,
+    trigger_cua_id: str = None,
+    agent_id: str = None,
 ) -> dict:
-    try:
-        resolved = Path(file_path).expanduser().resolve(strict=True)
-    except OSError as exc:
-        raise ValueError(f"File does not exist: {file_path}") from exc
-    if not resolved.is_file():
-        raise ValueError(f"File does not exist: {resolved}")
-    abs_path = str(resolved)
+    with _scoped_agent_id(agent_id):
+        try:
+            resolved = Path(file_path).expanduser().resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"File does not exist: {file_path}") from exc
+        if not resolved.is_file():
+            raise ValueError(f"File does not exist: {resolved}")
+        abs_path = str(resolved)
+        plat = current_platform()
+        trigger_clicked = False
 
-    if trigger_element is not None:
-        dispatch_window_action(window_id, {"type": "click", "element": trigger_element, "button": "left", "double": False}, cache_dir=cache_dir)
-        time.sleep(0.45)
-    elif trigger_x is not None and trigger_y is not None:
-        dispatch_window_action(window_id, {"type": "click", "x": int(trigger_x), "y": int(trigger_y), "button": "left", "double": False}, cache_dir=cache_dir)
-        time.sleep(0.45)
+        if plat == "macos":
+            pid = resolve_macos_pid_for_window(window_id)
+            native_client = _get_native_macos_cua_client()
+            if native_client is not None:
+                sf_step = {"type": "select_file", "path": abs_path}
+                if trigger_cua_id and native_client.has_inspected(window_id):
+                    sf_step["id"] = str(trigger_cua_id)
+                    trigger_clicked = True
+                elif trigger_x is not None and trigger_y is not None:
+                    sf_step["x"] = int(trigger_x)
+                    sf_step["y"] = int(trigger_y)
+                    trigger_clicked = True
+                elif trigger_element is not None:
+                    dispatch_window_action(
+                        window_id,
+                        {"type": "click", "element": trigger_element, "button": "left", "double": False},
+                        cache_dir=cache_dir,
+                    )
+                    trigger_clicked = True
+                    time.sleep(0.45)
+                sf_res = native_client.act(window_id, [sf_step], allow_activate=True, timeout=20.0)
+                if isinstance(sf_res, dict):
+                    sf_content = sf_res.get("content")
+                    sf_text = (
+                        str(sf_content[0].get("text") or "")
+                        if (isinstance(sf_content, list) and sf_content and isinstance(sf_content[0], dict))
+                        else ""
+                    )
+                    if not sf_res.get("isError") and "any_failed=false" in sf_text.lower():
+                        return {
+                            "window_id": int(window_id),
+                            "pid": int(pid),
+                            "path": abs_path,
+                            "method": "native_macos_cua_select_file",
+                        }
+                    if "window_owned_by_other_agent" in sf_text.lower() or "window lease conflict" in sf_text.lower():
+                        raise ValueError(
+                            f"Native macOS cua select_file failed on window {window_id}: {format_native_cua_failure(sf_text)}"
+                        )
 
-    plat = current_platform()
-    if plat == "windows":
-        return _select_file_windows(window_id, abs_path)
+            if not trigger_clicked:
+                if trigger_element is not None:
+                    dispatch_window_action(
+                        window_id,
+                        {"type": "click", "element": trigger_element, "button": "left", "double": False},
+                        cache_dir=cache_dir,
+                    )
+                    trigger_clicked = True
+                    time.sleep(0.45)
+                elif trigger_x is not None and trigger_y is not None:
+                    dispatch_window_action(
+                        window_id,
+                        {"type": "click", "x": int(trigger_x), "y": int(trigger_y), "button": "left", "double": False},
+                        cache_dir=cache_dir,
+                    )
+                    trigger_clicked = True
+                    time.sleep(0.45)
 
-    if plat == "macos":
-        pid = resolve_macos_pid_for_window(window_id)
-        prior_clip = _snapshot_clipboard()
-        can_use_clip = not (prior_clip and prior_clip[0] == "macos_rich_protect")
-        if can_use_clip and Path("/usr/bin/osascript").is_file() and _write_clipboard_text(abs_path):
-            focus_before = get_foreground_window()
-            script = (
-                'tell application "System Events"\n'
-                f"    set frontmost of (first application process whose unix id is {int(pid)}) to true\n"
-                "    delay 0.12\n"
-                '    keystroke "g" using {command down, shift down}\n'
-                "    delay 0.35\n"
-                '    keystroke "v" using {command down}\n'
-                "    delay 0.25\n"
-                "    key code 36\n"
-                "    delay 0.38\n"
-                "    key code 36\n"
-                "    delay 0.45\n"
-                "end tell"
-            )
-            try:
-                res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=8)
-                if res.returncode == 0:
-                    return {"window_id": int(window_id), "pid": int(pid), "path": abs_path, "method": "macos_go_to_file_sheet"}
-            finally:
-                _restore_clipboard(prior_clip)
-                if focus_before and focus_before != int(pid):
-                    restore_foreground_window(focus_before)
+            prior_clip = _snapshot_clipboard()
+            can_use_clip = not (prior_clip and prior_clip[0] == "macos_rich_protect")
+            if can_use_clip and Path("/usr/bin/osascript").is_file() and _write_clipboard_text(abs_path):
+                focus_before = get_foreground_window()
+                script = (
+                    'tell application "System Events"\n'
+                    f"    set frontmost of (first application process whose unix id is {int(pid)}) to true\n"
+                    "    delay 0.12\n"
+                    '    keystroke "g" using {command down, shift down}\n'
+                    "    delay 0.35\n"
+                    '    keystroke "v" using {command down}\n'
+                    "    delay 0.25\n"
+                    "    key code 36\n"
+                    "    delay 0.38\n"
+                    "    key code 36\n"
+                    "    delay 0.45\n"
+                    "end tell"
+                )
+                try:
+                    res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=8)
+                    if res.returncode == 0:
+                        return {"window_id": int(window_id), "pid": int(pid), "path": abs_path, "method": "macos_go_to_file_sheet"}
+                finally:
+                    _restore_clipboard(prior_clip)
+                    if focus_before and focus_before != int(pid):
+                        restore_foreground_window(focus_before)
 
-        if _cua_call("hotkey", {"pid": int(pid), "window_id": int(window_id), "keys": ["cmd", "shift", "g"], "delivery_mode": "foreground"}, cache_dir=cache_dir) is not None:
+            dispatch_window_action(window_id, {"type": "key", "key": "cmd+shift+g"}, cache_dir=cache_dir)
             time.sleep(0.25)
-            _cua_call("type_text", {"pid": int(pid), "window_id": int(window_id), "text": abs_path, "delivery_mode": "foreground"}, cache_dir=cache_dir)
+            dispatch_window_action(window_id, {"type": "paste", "value": abs_path}, cache_dir=cache_dir)
             time.sleep(0.15)
-            _cua_call("press_key", {"pid": int(pid), "window_id": int(window_id), "key": "return", "delivery_mode": "foreground"}, cache_dir=cache_dir)
+            dispatch_window_action(window_id, {"type": "key", "key": "Return"}, cache_dir=cache_dir)
             time.sleep(0.25)
-            _cua_call("press_key", {"pid": int(pid), "window_id": int(window_id), "key": "return", "delivery_mode": "foreground"}, cache_dir=cache_dir)
-            return {"window_id": int(window_id), "pid": int(pid), "path": abs_path, "method": "cua_driver_go_to_file"}
+            dispatch_window_action(window_id, {"type": "key", "key": "Return"}, cache_dir=cache_dir)
+            return {"window_id": int(window_id), "pid": int(pid), "path": abs_path, "method": "macos_go_to_file_sheet"}
 
-        dispatch_window_action(window_id, {"type": "key", "key": "cmd+shift+g"}, cache_dir=cache_dir)
-        time.sleep(0.25)
-        dispatch_window_action(window_id, {"type": "paste", "value": abs_path}, cache_dir=cache_dir)
+        if trigger_element is not None:
+            dispatch_window_action(window_id, {"type": "click", "element": trigger_element, "button": "left", "double": False}, cache_dir=cache_dir)
+            time.sleep(0.45)
+        elif trigger_x is not None and trigger_y is not None:
+            dispatch_window_action(window_id, {"type": "click", "x": int(trigger_x), "y": int(trigger_y), "button": "left", "double": False}, cache_dir=cache_dir)
+            time.sleep(0.45)
+
+        if plat == "windows":
+            return _select_file_windows(window_id, abs_path)
+
+        dispatch_window_action(window_id, {"type": "key", "key": "ctrl+l"}, cache_dir=cache_dir)
         time.sleep(0.15)
+        dispatch_window_action(window_id, {"type": "text", "value": abs_path}, cache_dir=cache_dir)
+        time.sleep(0.1)
         dispatch_window_action(window_id, {"type": "key", "key": "Return"}, cache_dir=cache_dir)
-        time.sleep(0.25)
-        dispatch_window_action(window_id, {"type": "key", "key": "Return"}, cache_dir=cache_dir)
-        return {"window_id": int(window_id), "pid": int(pid), "path": abs_path, "method": "macos_go_to_file_sheet"}
-
-    dispatch_window_action(window_id, {"type": "key", "key": "ctrl+l"}, cache_dir=cache_dir)
-    time.sleep(0.15)
-    dispatch_window_action(window_id, {"type": "text", "value": abs_path}, cache_dir=cache_dir)
-    time.sleep(0.1)
-    dispatch_window_action(window_id, {"type": "key", "key": "Return"}, cache_dir=cache_dir)
-    return {"window_id": int(window_id), "path": abs_path, "method": "linux_location_entry"}
+        return {"window_id": int(window_id), "path": abs_path, "method": "linux_location_entry"}
 
 
 def _resolve_windows_vk(user32, key_tok: str) -> tuple:
@@ -4426,7 +4344,7 @@ def _resolve_action_selector(window_id: int, step: dict, cache_dir: Path = None,
     return None
 
 
-def dispatch_window_action(window_id, action, cache_dir: Path = None):
+def dispatch_window_action(window_id, action, cache_dir: Path = None, mode: str = "background"):
     plat = current_platform()
     kind = action["type"]
     if kind == "wait_ms":
@@ -4457,13 +4375,16 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
         trig_x = action.get("x")
         trig_y = action.get("y")
         trig_resolved = None
+        trig_cua_id = None
         if trig_elem is None and action.get("query"):
             trig_resolved = _resolve_action_selector(window_id, action, cache_dir=cache_dir, allow_live=True)
             if trig_resolved is not None:
                 trig_elem = trig_resolved.get("index")
+                trig_cua_id = trig_resolved.get("cua_id")
                 c = trig_resolved.get("center")
                 if isinstance(c, list) and len(c) == 2:
                     trig_x, trig_y = int(c[0]), int(c[1])
+        sf_extra = {"trigger_cua_id": trig_cua_id} if trig_cua_id else {}
         select_file_in_dialog(
             window_id,
             action["path"],
@@ -4471,12 +4392,18 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
             trigger_x=trig_x,
             trigger_y=trig_y,
             cache_dir=cache_dir,
+            **sf_extra,
         )
         if trig_x is not None and trig_y is not None:
             return {"resolved_elem": trig_resolved, "center": [int(trig_x), int(trig_y)]}
         return None
 
-    resolved_elem = _resolve_action_selector(window_id, action, cache_dir=cache_dir, allow_live=True)
+    try:
+        resolved_elem = _resolve_action_selector(window_id, action, cache_dir=cache_dir, allow_live=True)
+    except ValueError:
+        if action.get("required") is False:
+            return {"resolved_elem": None, "skipped": True}
+        raise
     if resolved_elem is not None:
         cx, cy = resolved_elem.get("center", [0, 0])
         action = {**action, "x": int(cx), "y": int(cy)}
@@ -4508,62 +4435,66 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
             if not user32.IsWindow(hwnd):
                 raise ValueError(f"Window {window_id} does not exist")
             is_live_win32 = isinstance(user32, getattr(ctypes, "WinDLL", object))
-            _move_virtual_cursor(window_id, 0, fx, fy, cache_dir=cache_dir)
             _notify_recording_cursor(fx, fy, clicked=True)
-            msg_hwnd, cx1, cy1, sx1, sy1, cls_name = _resolve_windows_target_point_full(user32, hwnd, fx, fy)
-            sx2 = sx1 + (tx - fx)
-            sy2 = sy1 + (ty - fy)
-            cx2, cy2 = cx1 + (tx - fx), cy1 + (ty - fy)
-            if hasattr(user32, "ScreenToClient"):
-                pt2 = POINT(sx2, sy2)
-                if user32.ScreenToClient(msg_hwnd, ctypes.byref(pt2)):
-                    cx2, cy2 = int(pt2.x), int(pt2.y)
-            if button == "left":
-                down, up, mask = WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON
-            elif button == "right":
-                down, up, mask = WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON
-            else:
-                down, up, mask = WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON
-            is_custom = is_live_win32 and _is_custom_or_root_surface(window_id, msg_hwnd, cls_name)
-            lp_start = pack_lparam(cx1, cy1)
-            lp_end = pack_lparam(cx2, cy2)
-            user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, lp_start)
-            if is_live_win32 and hold_ms > 0:
-                time.sleep(0.03)
-            user32.PostMessageW(msg_hwnd, down, mask, lp_start)
-            if is_live_win32 and hold_ms > 0:
-                time.sleep(0.115 if is_custom else min(0.05, hold_ms / 2000.0))
-            step_sleep = (hold_ms / 1000.0) / float(steps) if (is_live_win32 and hold_ms > 0) else 0.0
-            for idx in range(1, steps + 1):
-                frac = idx / float(steps)
-                ix = int(round(cx1 + (cx2 - cx1) * frac))
-                iy = int(round(cy1 + (cy2 - cy1) * frac))
-                rx = int(round(fx + (tx - fx) * frac))
-                ry = int(round(fy + (ty - fy) * frac))
-                user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, mask, pack_lparam(ix, iy))
-                _notify_recording_cursor(rx, ry, clicked=True)
-                if step_sleep > 0:
-                    time.sleep(step_sleep)
-            if is_custom and hold_ms > 0:
-                time.sleep(0.115)
-                user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, mask, lp_end)
-            user32.PostMessageW(msg_hwnd, up, 0, lp_end)
-            _notify_recording_cursor(tx, ty, clicked=False)
-            _move_virtual_cursor(window_id, 0, tx, ty, cache_dir=cache_dir)
+            try:
+                msg_hwnd, cx1, cy1, sx1, sy1, cls_name = _resolve_windows_target_point_full(user32, hwnd, fx, fy)
+                sx2 = sx1 + (tx - fx)
+                sy2 = sy1 + (ty - fy)
+                cx2, cy2 = cx1 + (tx - fx), cy1 + (ty - fy)
+                if hasattr(user32, "ScreenToClient"):
+                    pt2 = POINT(sx2, sy2)
+                    if user32.ScreenToClient(msg_hwnd, ctypes.byref(pt2)):
+                        cx2, cy2 = int(pt2.x), int(pt2.y)
+                if button == "left":
+                    down, up, mask = WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON
+                elif button == "right":
+                    down, up, mask = WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON
+                else:
+                    down, up, mask = WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON
+                is_custom = is_live_win32 and _is_custom_or_root_surface(window_id, msg_hwnd, cls_name)
+                lp_start = pack_lparam(cx1, cy1)
+                lp_end = pack_lparam(cx2, cy2)
+                user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, 0, lp_start)
+                if is_live_win32 and hold_ms > 0:
+                    time.sleep(0.03)
+                user32.PostMessageW(msg_hwnd, down, mask, lp_start)
+                if is_live_win32 and hold_ms > 0:
+                    time.sleep(0.115 if is_custom else min(0.05, hold_ms / 2000.0))
+                step_sleep = (hold_ms / 1000.0) / float(steps) if (is_live_win32 and hold_ms > 0) else 0.0
+                for idx in range(1, steps + 1):
+                    frac = idx / float(steps)
+                    ix = int(round(cx1 + (cx2 - cx1) * frac))
+                    iy = int(round(cy1 + (cy2 - cy1) * frac))
+                    rx = int(round(fx + (tx - fx) * frac))
+                    ry = int(round(fy + (ty - fy) * frac))
+                    user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, mask, pack_lparam(ix, iy))
+                    _notify_recording_cursor(rx, ry, clicked=True)
+                    if step_sleep > 0:
+                        time.sleep(step_sleep)
+                if is_custom and hold_ms > 0:
+                    time.sleep(0.115)
+                    user32.PostMessageW(msg_hwnd, WM_MOUSEMOVE, mask, lp_end)
+                user32.PostMessageW(msg_hwnd, up, 0, lp_end)
+            finally:
+                _notify_recording_cursor(tx, ty, clicked=False)
             return drag_meta
         if plat == "macos":
             pid = resolve_macos_pid_for_window(window_id)
-            _move_virtual_cursor(window_id, pid, fx, fy, cache_dir=cache_dir)
             _notify_recording_cursor(fx, fy, clicked=True)
-            if _cua_call(
-                "drag",
-                {"pid": int(pid), "window_id": int(window_id), "from_x": float(fx), "from_y": float(fy), "to_x": float(tx), "to_y": float(ty), "button": button},
-                cache_dir=cache_dir,
-            ) is None:
-                win_x, win_y = _window_origin(window_id)
-                _dispatch_macos_drag(win_x + fx, win_y + fy, win_x + tx, win_y + ty, steps=steps, button=button, hold_ms=hold_ms, pid=pid, window_id=window_id)
-            _notify_recording_cursor(tx, ty, clicked=False)
-            _move_virtual_cursor(window_id, pid, tx, ty, cache_dir=cache_dir)
+            try:
+                if mode == "foreground-burst":
+                    win_x, win_y = _window_origin(window_id)
+                    _dispatch_macos_drag(win_x + fx, win_y + fy, win_x + tx, win_y + ty, steps=steps, button=button, hold_ms=hold_ms, pid=0, window_id=0)
+                elif not _dispatch_macos_via_native_cua(
+                    window_id,
+                    "drag",
+                    action,
+                    drag_endpoints=(fx, fy, tx, ty, steps, hold_ms, button),
+                ):
+                    win_x, win_y = _window_origin(window_id)
+                    _dispatch_macos_drag(win_x + fx, win_y + fy, win_x + tx, win_y + ty, steps=steps, button=button, hold_ms=hold_ms, pid=pid, window_id=window_id)
+            finally:
+                _notify_recording_cursor(tx, ty, clicked=False)
             return drag_meta
         executable = shutil.which("xdotool")
         if not executable:
@@ -4586,10 +4517,9 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
 
     if kind == "move":
         if plat == "macos":
-            pid = resolve_macos_pid_for_window(window_id)
-            _move_virtual_cursor(window_id, pid, action["x"], action["y"], cache_dir=cache_dir)
+            if mode != "foreground-burst" and _dispatch_macos_via_native_cua(window_id, "move", action):
+                return action_meta
         elif plat == "windows":
-            _move_virtual_cursor(window_id, 0, action["x"], action["y"], cache_dir=cache_dir)
             user32 = ctypes.windll.user32
             hwnd = ctypes.wintypes.HWND(int(window_id))
             if user32.IsWindow(hwnd):
@@ -4606,16 +4536,7 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
         if not user32.IsWindow(hwnd):
             raise ValueError(f"Window {window_id} does not exist")
         is_live_win32 = isinstance(user32, getattr(ctypes, "WinDLL", object))
-        if "x" in action and "y" in action:
-            _move_virtual_cursor(window_id, 0, action["x"], action["y"], cache_dir=cache_dir)
         if kind == "set_value":
-            if resolved_elem and resolved_elem.get("element_token"):
-                if _cua_call(
-                    "set_value",
-                    {"window_id": int(window_id), "element_token": resolved_elem["element_token"], "value": action["value"], "submit": bool(action.get("submit", False))},
-                    cache_dir=cache_dir,
-                ) is not None:
-                    return action_meta
             if resolved_elem and resolved_elem.get("runtime_id"):
                 if _invoke_windows_uia_action(window_id, resolved_elem["runtime_id"], "set_value", value=action["value"], submit=bool(action.get("submit", False))):
                     if action.get("submit"):
@@ -4640,11 +4561,6 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
                 user32.PostMessageW(target_hwnd, WM_KEYUP, 0x0D, 0)
             return action_meta
         if kind == "ax_action":
-            if resolved_elem and resolved_elem.get("element_token"):
-                act_name = action["action"]
-                tool = "perform_secondary_action" if act_name in {"AXShowMenu", "performSecondaryAction"} else "click"
-                if _cua_call(tool, {"window_id": int(window_id), "element_token": resolved_elem["element_token"]}, cache_dir=cache_dir) is not None:
-                    return action_meta
             if resolved_elem and resolved_elem.get("runtime_id") and action["action"] not in {"AXShowMenu", "performSecondaryAction"}:
                 if _invoke_windows_uia_action(window_id, resolved_elem["runtime_id"], "ax_action"):
                     return action_meta
@@ -4658,9 +4574,6 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
             user32.PostMessageW(msg_hwnd, WM_LBUTTONUP, 0, lparam)
             return action_meta
         if kind == "click":
-            if resolved_elem and resolved_elem.get("element_token") and not action.get("double", False):
-                if _cua_call("click", {"window_id": int(window_id), "element_token": resolved_elem["element_token"], "button": action.get("button", "left")}, cache_dir=cache_dir) is not None:
-                    return action_meta
             if resolved_elem and resolved_elem.get("runtime_id") and action.get("button", "left") == "left" and not action.get("double", False):
                 if _invoke_windows_uia_action(window_id, resolved_elem["runtime_id"], "click"):
                     return action_meta
@@ -4755,38 +4668,17 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
         return action_meta
 
     if plat == "macos":
+        if mode != "foreground-burst" and kind in {"set_value", "text", "paste", "key", "ax_action", "click", "scroll"}:
+            if _dispatch_macos_via_native_cua(window_id, kind, action, resolved_elem=resolved_elem):
+                return action_meta
         pid = resolve_macos_pid_for_window(window_id)
 
         if kind == "set_value":
             wrote = False
             is_web_elem = bool(resolved_elem and resolved_elem.get("in_web_content"))
             is_popup = bool(resolved_elem and resolved_elem.get("role") in {"AXPopUpButton", "AXComboBox"})
-            if resolved_elem and resolved_elem.get("element_token") and (not is_web_elem or is_popup):
-                sv = _cua_call(
-                    "set_value",
-                    {"pid": int(pid), "element_token": resolved_elem["element_token"], "value": action["value"]},
-                    cache_dir=cache_dir,
-                )
-                if sv is not None:
-                    wrote = True
-            if not wrote and resolved_elem and (not is_web_elem or is_popup):
+            if resolved_elem and (not is_web_elem or is_popup):
                 wrote = _perform_macos_native_ax_action(pid, window_id, resolved_elem, "set_value", value=action["value"])
-            if not wrote and "x" in action and "y" in action:
-                tt = _cua_call(
-                    "type_text",
-                    {"pid": int(pid), "window_id": int(window_id), "x": float(action["x"]), "y": float(action["y"]), "text": action["value"]},
-                    cache_dir=cache_dir,
-                )
-                if tt is not None:
-                    wrote = True
-            if not wrote and resolved_elem and resolved_elem.get("element_token"):
-                tt = _cua_call(
-                    "type_text",
-                    {"pid": int(pid), "element_token": resolved_elem["element_token"], "text": action["value"]},
-                    cache_dir=cache_dir,
-                )
-                if tt is not None:
-                    wrote = True
             if not wrote and resolved_elem:
                 wrote = _perform_macos_native_ax_action(pid, window_id, resolved_elem, "set_value", value=action["value"])
             if not wrote:
@@ -4799,22 +4691,10 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
                 raise ValueError(f"Failed to set_value on macOS pid {pid} in background without stealing focus")
             if action.get("submit"):
                 time.sleep(0.08)
-                if _cua_call("press_key", {"pid": int(pid), "window_id": int(window_id), "key": "return"}, cache_dir=cache_dir) is None:
-                    _post_macos_key_to_pid(pid, 36)
+                _post_macos_key_to_pid(pid, 36)
             return action_meta
 
         if kind == "text":
-            tt_args = {"pid": int(pid), "text": action["value"]}
-            if "x" in action and "y" in action:
-                tt_args["window_id"] = int(window_id)
-                tt_args["x"] = float(action["x"])
-                tt_args["y"] = float(action["y"])
-            elif resolved_elem and resolved_elem.get("element_token"):
-                tt_args["element_token"] = resolved_elem["element_token"]
-            else:
-                tt_args["window_id"] = int(window_id)
-            if _cua_call("type_text", tt_args, cache_dir=cache_dir) is not None:
-                return action_meta
             if _post_macos_text_to_pid(pid, action["value"]):
                 return action_meta
             raise ValueError(f"Failed to type text to macOS pid {pid} in background without stealing focus")
@@ -4822,16 +4702,13 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
         if kind == "paste":
             if "x" in action and "y" in action:
                 focused_ok = False
-                if resolved_elem and resolved_elem.get("element_token"):
-                    focused_ok = _cua_call("click", {"pid": int(pid), "element_token": resolved_elem["element_token"], "action": "press", "button": "left"}, cache_dir=cache_dir) is not None
-                if not focused_ok and resolved_elem:
+                if resolved_elem:
                     focused_ok = _perform_macos_native_ax_action(pid, window_id, resolved_elem, "ax_action", action_name="AXFocus")
                 if not focused_ok:
-                    if _cua_call("click", {"pid": int(pid), "window_id": int(window_id), "x": float(action["x"]), "y": float(action["y"]), "button": "left", "count": 1}, cache_dir=cache_dir) is None:
-                        win_x, win_y = _window_origin(window_id)
-                        abs_fx, abs_fy = win_x + int(action["x"]), win_y + int(action["y"])
-                        if not _macos_ax_hit_test_press(pid, abs_fx, abs_fy):
-                            _dispatch_macos_click(abs_fx, abs_fy, pid=pid, window_id=window_id)
+                    win_x, win_y = _window_origin(window_id)
+                    abs_fx, abs_fy = win_x + int(action["x"]), win_y + int(action["y"])
+                    if not _macos_ax_hit_test_press(pid, abs_fx, abs_fy):
+                        _dispatch_macos_click(abs_fx, abs_fy, pid=pid, window_id=window_id)
                 time.sleep(0.05)
             prior_clip = _snapshot_clipboard()
             if prior_clip and prior_clip[0] == "macos_rich_protect":
@@ -4839,14 +4716,9 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
                     return action_meta
             try:
                 if _write_clipboard_text(action["value"]):
-                    hk_args = {"pid": int(pid), "window_id": int(window_id), "keys": ["cmd", "v"]}
-                    if "x" in action and "y" in action:
-                        hk_args["x"] = float(action["x"])
-                        hk_args["y"] = float(action["y"])
-                    if _cua_call("hotkey", hk_args, cache_dir=cache_dir) is None:
-                        if not _post_macos_key_to_pid(pid, 9, ["cmd"]):
-                            if not _post_macos_text_to_pid(pid, action["value"]):
-                                raise ValueError(f"Failed to paste to macOS pid {pid} in background")
+                    if not _post_macos_key_to_pid(pid, 9, ["cmd"]):
+                        if not _post_macos_text_to_pid(pid, action["value"]):
+                            raise ValueError(f"Failed to paste to macOS pid {pid} in background")
                     time.sleep(0.08)
                 elif not _post_macos_text_to_pid(pid, action["value"]):
                     raise ValueError(f"Failed to type paste fallback to macOS pid {pid} in background")
@@ -4861,21 +4733,9 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
                     raise ValueError(f"Unsupported macOS key name: {key_tok}")
                 kcode = NAMED_KEY_CODES_MACOS[key_tok]
                 if mods:
-                    hk_args = {"pid": int(pid), "window_id": int(window_id), "keys": [*mods, key_tok.lower()]}
-                    if "x" in action and "y" in action:
-                        hk_args["x"] = float(action["x"])
-                        hk_args["y"] = float(action["y"])
-                    if _cua_call("hotkey", hk_args, cache_dir=cache_dir) is not None:
-                        return action_meta
                     if _post_macos_key_to_pid(pid, kcode, mods):
                         return action_meta
                     raise ValueError(f"Failed to send hotkey {action['key']} to macOS pid {pid} in background")
-                pk_args = {"pid": int(pid), "window_id": int(window_id), "key": key_tok.lower()}
-                if "x" in action and "y" in action:
-                    pk_args["x"] = float(action["x"])
-                    pk_args["y"] = float(action["y"])
-                if _cua_call("press_key", pk_args, cache_dir=cache_dir) is not None:
-                    return action_meta
                 if _post_macos_key_to_pid(pid, kcode):
                     return action_meta
                 raise ValueError(f"Failed to press key {key_tok} on macOS pid {pid} in background")
@@ -4889,10 +4749,6 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
                 if resolved_elem:
                     _perform_macos_native_ax_action(pid, window_id, resolved_elem, "ax_action", action_name=act_name)
                 return action_meta
-            if resolved_elem and resolved_elem.get("element_token"):
-                cua_act = "show_menu" if act_name in {"AXShowMenu", "performSecondaryAction"} else ("confirm" if act_name == "AXConfirm" else ("cancel" if act_name == "AXCancel" else "press"))
-                if _cua_call("click", {"pid": int(pid), "element_token": resolved_elem["element_token"], "action": cua_act}, cache_dir=cache_dir) is not None:
-                    return action_meta
             if resolved_elem and _perform_macos_native_ax_action(pid, window_id, resolved_elem, "ax_action", action_name=act_name):
                 return action_meta
             kind = "click"
@@ -4902,24 +4758,26 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
             button = action.get("button", "left")
             double = bool(action.get("double", False))
             hold_ms = action.get("hold_ms")
+            if mode == "foreground-burst":
+                win_x, win_y = _window_origin(window_id)
+                abs_cx, abs_cy = win_x + int(action["x"]), win_y + int(action["y"])
+                if _dispatch_macos_click(
+                    abs_cx,
+                    abs_cy,
+                    button=button,
+                    double=double,
+                    hold_ms=int(hold_ms or 0),
+                    pid=0,
+                    window_id=0,
+                ):
+                    return action_meta
+                raise ValueError(f"Failed to click macOS window {window_id} in foreground-burst")
             if resolved_elem and button == "left" and not double and hold_ms is None:
                 eb = resolved_elem.get("bounds") or []
                 if resolved_elem.get("in_web_content") and len(eb) == 4 and (int(eb[1]) < 48 or int(eb[1]) + int(eb[3]) > 700):
                     _perform_macos_native_ax_action(pid, window_id, resolved_elem, "ax_action", action_name="AXScrollToVisible")
-                if resolved_elem.get("element_token"):
-                    if _cua_call("click", {"pid": int(pid), "element_token": resolved_elem["element_token"], "button": button, "action": "press"}, cache_dir=cache_dir) is not None:
-                        return action_meta
                 if _perform_macos_native_ax_action(pid, window_id, resolved_elem, "click", action_name="AXPress"):
                     return action_meta
-            elif resolved_elem and resolved_elem.get("element_token") and not double and hold_ms is None:
-                if _cua_call("click", {"pid": int(pid), "element_token": resolved_elem["element_token"], "button": button}, cache_dir=cache_dir) is not None:
-                    return action_meta
-            if _cua_call(
-                "click",
-                {"pid": int(pid), "window_id": int(window_id), "x": float(action["x"]), "y": float(action["y"]), "button": button, "count": 2 if double else 1},
-                cache_dir=cache_dir,
-            ) is not None:
-                return action_meta
             win_x, win_y = _window_origin(window_id)
             abs_cx, abs_cy = win_x + int(action["x"]), win_y + int(action["y"])
             if button == "left" and not double and hold_ms is None and _macos_ax_hit_test_press(pid, abs_cx, abs_cy):
@@ -4938,23 +4796,10 @@ def dispatch_window_action(window_id, action, cache_dir: Path = None):
 
         if kind == "scroll":
             delta = int(action["delta"])
-            direction = "up" if delta > 0 else "down"
-            if abs(delta) >= 500:
-                scroll_by = "page"
-                amount = max(1, min(10, abs(delta) // 500))
-            else:
-                scroll_by = "line"
-                amount = max(1, min(50, abs(delta) // 35 or 1))
-            scroll_args = {"pid": int(pid), "direction": direction, "by": scroll_by, "amount": amount}
-            if resolved_elem and resolved_elem.get("element_token"):
-                scroll_args["element_token"] = resolved_elem["element_token"]
-            else:
-                scroll_args["window_id"] = int(window_id)
-                scroll_args["x"] = float(action["x"])
-                scroll_args["y"] = float(action["y"])
-            if _cua_call("scroll", scroll_args, cache_dir=cache_dir) is not None:
-                return action_meta
             win_x, win_y = _window_origin(window_id)
+            if mode == "foreground-burst":
+                _dispatch_macos_scroll(win_x + int(action["x"]), win_y + int(action["y"]), delta, pid=0, window_id=0)
+                return action_meta
             _dispatch_macos_scroll(win_x + int(action["x"]), win_y + int(action["y"]), delta, pid=pid, window_id=window_id)
             return action_meta
 
@@ -5722,6 +5567,54 @@ def execute_batch(
     inspect_output: Path = None,
     inspect_query: str = None,
     wait_ready_ms: int = 0,
+    agent_id: str = None,
+):
+    with _scoped_agent_id(agent_id):
+        return _execute_batch_impl(
+            window_id=window_id,
+            actions=actions,
+            mode=mode,
+            min_idle_ms=min_idle_ms,
+            capture_after=capture_after,
+            cache_dir=cache_dir,
+            show_cursor=show_cursor,
+            record_mp4=record_mp4,
+            fps=fps,
+            contact_sheet=contact_sheet,
+            sweep_dir=sweep_dir,
+            overwrite=overwrite,
+            idle_wait_ms=idle_wait_ms,
+            exclude_sweep_paths=exclude_sweep_paths,
+            stop_on_unchanged=stop_on_unchanged,
+            inspect_after=inspect_after,
+            inspect_mode=inspect_mode,
+            inspect_output=inspect_output,
+            inspect_query=inspect_query,
+            wait_ready_ms=wait_ready_ms,
+        )
+
+
+def _execute_batch_impl(
+    window_id,
+    actions,
+    mode="background",
+    min_idle_ms=1500,
+    capture_after=None,
+    cache_dir: Path = None,
+    show_cursor: bool = True,
+    record_mp4: Path = None,
+    fps: int = DEFAULT_VIDEO_FPS,
+    contact_sheet: Path = None,
+    sweep_dir: Path = None,
+    overwrite: bool = False,
+    idle_wait_ms: int = 0,
+    exclude_sweep_paths=None,
+    stop_on_unchanged: bool = False,
+    inspect_after: bool = False,
+    inspect_mode: str = "ax",
+    inspect_output: Path = None,
+    inspect_query: str = None,
+    wait_ready_ms: int = 0,
 ):
     attach_interactive_desktop()
     window_id = int(window_id)
@@ -5817,11 +5710,17 @@ def execute_batch(
                 pass
         last_injected_cursor = cursor_before
         for step_idx, step in enumerate(validated, start=1):
-            if mode == "foreground-burst" and last_injected_cursor is not None:
-                current_cursor = get_cursor_pos()
-                if current_cursor is not None and (abs(current_cursor[0] - last_injected_cursor[0]) > 10 or abs(current_cursor[1] - last_injected_cursor[1]) > 10):
-                    aborted = True
-                    break
+            if mode == "foreground-burst":
+                if last_injected_cursor is not None:
+                    current_cursor = get_cursor_pos()
+                    if current_cursor is not None and (abs(current_cursor[0] - last_injected_cursor[0]) > 10 or abs(current_cursor[1] - last_injected_cursor[1]) > 10):
+                        aborted = True
+                        break
+                if step["type"] in {"text", "paste", "set_value", "key"}:
+                    phys_kb_idle = _get_physical_keyboard_idle_ms()
+                    if phys_kb_idle is not None and phys_kb_idle < 600:
+                        aborted = True
+                        break
             if step["type"] == "wait_ms" and mode == "foreground-burst" and record_mp4 is None and step["ms"] >= 200 and foreground_claimed:
                 set_cursor_pos(cursor_before)
                 last_injected_cursor = cursor_before
@@ -5908,7 +5807,9 @@ def execute_batch(
                 except Exception:
                     prev_raw_img = None
 
-            if cache_dir is None:
+            if is_real_dispatcher and mode != "background":
+                dispatch_meta = dispatch_window_action(window_id, step, cache_dir=cache_dir, mode=mode)
+            elif cache_dir is None:
                 dispatch_meta = dispatch_window_action(window_id, step)
             else:
                 dispatch_meta = dispatch_window_action(window_id, step, cache_dir=cache_dir)
@@ -6003,7 +5904,14 @@ def execute_batch(
                         if contact_sheet is not None:
                             sheet_items.append((step_frame, f"Step {step_idx:02d}: {_step_summary_label(step)}"))
                     prev_raw_img = cur_raw_img
-                    if step_idx in unchanged_steps and (stop_on_unchanged or bool(step.get("required"))):
+                    next_step = validated[step_idx] if step_idx < len(validated) else None
+                    is_focus_prep_click = (
+                        step["type"] in {"click", "ax_action"}
+                        and not bool(step.get("required"))
+                        and next_step is not None
+                        and next_step["type"] in {"text", "paste", "set_value", "key"}
+                    )
+                    if step_idx in unchanged_steps and not is_focus_prep_click and (stop_on_unchanged or bool(step.get("required"))):
                         stopped_on_unchanged_step = step_idx
                         break
                 except Exception:
@@ -6627,6 +6535,7 @@ def main(argv: list = None):
     insp_parser.add_argument("--output", type=Path)
     insp_parser.add_argument("--overwrite", action="store_true")
     insp_parser.add_argument("--sweep-dir", type=Path, default=None)
+    insp_parser.add_argument("--agent-id", type=str, default=None)
     _add_inline_app_args(insp_parser)
     act_parser = subparsers.add_parser("batch-act")
     act_parser.add_argument("--window-id", type=int, default=None)
@@ -6649,6 +6558,7 @@ def main(argv: list = None):
     act_parser.add_argument("--format", dest="output_format", choices=["compact", "full", "lines"], default="compact")
     act_parser.add_argument("--overwrite", action="store_true")
     act_parser.add_argument("--sweep-dir", type=Path, default=None)
+    act_parser.add_argument("--agent-id", type=str, default=None)
     _add_inline_app_args(act_parser)
     clean_parser = subparsers.add_parser("clean-validation")
     clean_parser.add_argument("--dir", required=True, dest="directory", type=Path)
@@ -6657,10 +6567,15 @@ def main(argv: list = None):
     file_parser.add_argument("--window-id", type=int, required=True)
     file_parser.add_argument("--path", required=True)
     file_parser.add_argument("--element", default=None)
+    file_parser.add_argument("--query", type=str, default=None)
+    file_parser.add_argument("--role", type=str, default=None)
+    file_parser.add_argument("--exact", action="store_true")
+    file_parser.add_argument("--nth", type=int, default=0)
     file_parser.add_argument("--x", type=int, default=None)
     file_parser.add_argument("--y", type=int, default=None)
     file_parser.add_argument("--capture-after", type=Path)
     file_parser.add_argument("--overwrite", action="store_true")
+    file_parser.add_argument("--agent-id", type=str, default=None)
     bro_parser = subparsers.add_parser("open-browser-window")
     bro_parser.add_argument("--app", required=True)
     bro_parser.add_argument("--url", default="about:blank")
@@ -6715,6 +6630,8 @@ def main(argv: list = None):
                     insp_kwargs["exclude_sweep_paths"] = excl
                 if args.wait_ready_ms and args.wait_ready_ms > 0:
                     insp_kwargs["wait_ready_ms"] = args.wait_ready_ms
+                if args.agent_id:
+                    insp_kwargs["agent_id"] = args.agent_id
                 result = inspect_window(target_wid, **insp_kwargs)
                 if launch_info is not None:
                     result["launched_app"] = launch_info
@@ -6729,10 +6646,21 @@ def main(argv: list = None):
             step = {"type": "select_file", "path": args.path}
             if args.element is not None:
                 step["element"] = int(args.element) if str(args.element).isdigit() else args.element
+            elif args.query is not None:
+                step["query"] = args.query
+                if args.role is not None:
+                    step["role"] = args.role
+                if args.exact:
+                    step["exact"] = True
+                if args.nth:
+                    step["nth"] = args.nth
             elif args.x is not None and args.y is not None:
                 step["x"] = args.x
                 step["y"] = args.y
-            result = execute_batch(args.window_id, [step], capture_after=args.capture_after, overwrite=args.overwrite)
+            sf_kwargs = {"capture_after": args.capture_after, "overwrite": args.overwrite}
+            if args.agent_id:
+                sf_kwargs["agent_id"] = args.agent_id
+            result = execute_batch(args.window_id, [step], **sf_kwargs)
         elif args.command == "open-browser-window":
             result = open_browser_window(args.app, url=args.url, isolated=args.isolated)
         elif args.command == "open-path":
@@ -6786,6 +6714,8 @@ def main(argv: list = None):
                         batch_kwargs["wait_ready_ms"] = eff_wait_ready
                 elif args.wait_ready_ms is not None and args.wait_ready_ms > 0:
                     batch_kwargs["wait_ready_ms"] = args.wait_ready_ms
+                if args.agent_id:
+                    batch_kwargs["agent_id"] = args.agent_id
                 result = execute_batch(
                     target_wid,
                     actions,

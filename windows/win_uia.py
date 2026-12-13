@@ -203,8 +203,8 @@ class PersistentUIAWorker:
         self,
         window_id: int,
         bounds: list[int],
-        max_nodes: int = 2400,
-        max_elements: int = 150,
+        max_nodes: int = 3200,
+        max_elements: int = 180,
         freshly_enabled: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, bool]:
         rx, ry, rw, rh = [int(v) for v in bounds]
@@ -236,8 +236,8 @@ class PersistentUIAWorker:
         self,
         window_id: int,
         bounds: list[int],
-        max_nodes: int = 2400,
-        max_elements: int = 150,
+        max_nodes: int = 3200,
+        max_elements: int = 180,
         freshly_enabled: bool = False,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         items, _, ok, has_doc = self.extract_full(
@@ -253,8 +253,8 @@ class PersistentUIAWorker:
         self,
         window_id: int,
         bounds: list[int],
-        max_nodes: int = 2400,
-        max_elements: int = 150,
+        max_nodes: int = 3200,
+        max_elements: int = 180,
         freshly_enabled: bool = False,
     ) -> list[dict[str, Any]]:
         items, _, _, _ = self.extract_full(

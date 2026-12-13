@@ -184,6 +184,23 @@ class CuaWindowsMcpTests(unittest.TestCase):
         self.assertIn("ax_mode", by_name["cua_act"]["inputSchema"]["properties"])
         self.assertEqual(by_name["cua_act"]["inputSchema"]["properties"]["ax_mode"]["enum"], ["auto", "diff", "full"])
         self.assertEqual(by_name["cua_act"]["inputSchema"]["properties"]["image"]["enum"], ["auto", "always", "never"])
+        self.assertIn("tabs", by_name["cua_observe"]["inputSchema"]["properties"])
+        self.assertIn("query", by_name["cua_observe"]["inputSchema"]["properties"])
+        action_items = by_name["cua_act"]["inputSchema"]["properties"]["actions"]["items"]
+        self.assertIn("properties", action_items)
+        self.assertIn("scroll_to", action_items["properties"]["type"]["enum"])
+
+        def _has_bare_object(node):
+            if isinstance(node, dict):
+                if node.get("type") == "object" and not node.get("properties"):
+                    return True
+                return any(_has_bare_object(v) for v in node.values())
+            if isinstance(node, list):
+                return any(_has_bare_object(v) for v in node)
+            return False
+
+        for tool_name, tool_def in by_name.items():
+            self.assertFalse(_has_bare_object(tool_def["inputSchema"]), f"Untyped bare object in {tool_name}")
         for tool_name in ("cua_windows", "cua_observe", "cua_act", "cua_close_stream"):
             self.assertIn("agent_id", by_name[tool_name]["inputSchema"]["properties"])
         self.assertIn("force", by_name["cua_close_stream"]["inputSchema"]["properties"])
@@ -304,7 +321,7 @@ class CuaWindowsMcpTests(unittest.TestCase):
             },
         )
         txt = res_ha["content"][0]["text"]
-        self.assertIn("any_failed=False", txt)
+        self.assertIn("any_failed=false", txt)
         self.assertIn("tier=tier3_win32_hover", txt)
         self.assertIn("tier=already_selected", txt)
         self.assertEqual(cua_mod.dispatched[0][1]["type"], "move")
@@ -323,12 +340,13 @@ class CuaWindowsMcpTests(unittest.TestCase):
                     {"type": "scroll", "direction": "down", "amount": 2},
                     {"type": "drag", "from_id": "e2", "to_id": "e4"},
                 ],
+                "allow_activate": False,
                 "observe_after": False,
                 "image": "never",
                 "settle_ms": 0,
             },
         )
-        self.assertIn("any_failed=False", res_sc["content"][0]["text"])
+        self.assertIn("any_failed=false", res_sc["content"][0]["text"])
         scroll_call = next(a for _, a in cua_mod.dispatched if a["type"] == "scroll")
         self.assertEqual(scroll_call["delta"], -240)
         drag_call = next(a for _, a in cua_mod.dispatched if a["type"] == "drag")
@@ -443,7 +461,7 @@ class CuaWindowsMcpTests(unittest.TestCase):
             "cua_act",
             {"window_id": 4242, "actions": [{"type": "click", "id": "e1"}], "allow_activate": False, "image": "auto", "settle_ms": 0},
         )
-        self.assertIn("any_failed=True", res_fail["content"][0]["text"])
+        self.assertIn("any_failed=true", res_fail["content"][0]["text"])
         self.assertEqual(len(res_fail["content"]), 2)
         self.assertEqual(res_fail["content"][1]["type"], "image")
 
@@ -458,7 +476,7 @@ class CuaWindowsMcpTests(unittest.TestCase):
             },
         )
         missing_text = res_missing["content"][0]["text"]
-        self.assertIn("any_failed=True", missing_text)
+        self.assertIn("any_failed=true", missing_text)
         self.assertIn("tier=target_not_found", missing_text)
         self.assertIn("tier=skipped_after_failure", missing_text)
 
@@ -476,7 +494,7 @@ class CuaWindowsMcpTests(unittest.TestCase):
             },
         )
         diff_text = res_diff["content"][0]["text"]
-        self.assertIn("any_failed=False", diff_text)
+        self.assertIn("any_failed=false", diff_text)
         self.assertIn("--- AX DIFF", diff_text)
 
         # Wait alias coverage (text + timeout_ms) and empty-query missing_query fast failure
@@ -492,7 +510,7 @@ class CuaWindowsMcpTests(unittest.TestCase):
                 "image": "never",
             },
         )
-        self.assertIn("any_failed=False", res_wait_text["content"][0]["text"])
+        self.assertIn("any_failed=false", res_wait_text["content"][0]["text"])
 
         t_missing0 = time.perf_counter()
         res_missing_q = srv_ok.handle_tool_call(
@@ -506,7 +524,7 @@ class CuaWindowsMcpTests(unittest.TestCase):
         )
         t_missing_ms = (time.perf_counter() - t_missing0) * 1000.0
         missing_txt = res_missing_q["content"][0]["text"]
-        self.assertIn("any_failed=True", missing_txt)
+        self.assertIn("any_failed=true", missing_txt)
         self.assertIn("tier=missing_query", missing_txt)
         self.assertLess(t_missing_ms, 200.0)
 
@@ -541,7 +559,7 @@ class CuaWindowsMcpTests(unittest.TestCase):
             "cua_act",
             {"window_id": 4242, "actions": [{"type": "select", "id": "e1", "option": "Programming"}], "observe_after": True, "image": "auto"},
         )
-        self.assertIn("any_failed=False", res_sel_ok["content"][0]["text"])
+        self.assertIn("any_failed=false", res_sel_ok["content"][0]["text"])
         self.assertIn("tier=tier1_uia_select", res_sel_ok["content"][0]["text"])
 
         res_sel_not_found = srv_sel.handle_tool_call(
@@ -825,6 +843,8 @@ class CuaWindowsMcpTests(unittest.TestCase):
         self.assertEqual(selected_files, [])
 
         # select_file with existing file delegates cleanly to select_file_in_dialog
+        import win_capture
+
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "cover.png"
             f.write_bytes(b"PNG")
@@ -927,6 +947,8 @@ class CuaWindowsMcpTests(unittest.TestCase):
 
         # select_file reports select_file_dialog_still_open when dialog fails to close
         fake_cua.select_file_in_dialog = lambda wid, path: {"dialog_window_id": 900, "dialog_closed": False}
+        import win_capture
+
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "asset.png"
             f.write_bytes(b"PNG")
@@ -935,9 +957,11 @@ class CuaWindowsMcpTests(unittest.TestCase):
                 {"window_id": 4242, "actions": [{"type": "select_file", "path": str(f)}], "observe_after": False, "settle_ms": 0},
             )
             self.assertIn("tier=select_file_dialog_still_open", stuck_sf["content"][0]["text"])
-            self.assertIn("any_failed=True", stuck_sf["content"][0]["text"])
+            self.assertIn("any_failed=true", stuck_sf["content"][0]["text"])
 
     def test_multi_agent_concurrency_locks_leases_epochs_and_parallel_rpc(self):
+        import win_capture
+
         with tempfile.TemporaryDirectory() as td:
             coord = win_coord.ConcurrencyCoordinator(td)
 
@@ -1071,8 +1095,8 @@ class CuaWindowsMcpTests(unittest.TestCase):
             t_a.join(timeout=5.0)
             t_b.join(timeout=5.0)
             self.assertEqual(max_in_flight, 1)
-            self.assertIn("any_failed=False", results["agent-a"]["content"][0]["text"])
-            self.assertIn("any_failed=False", results["agent-b"]["content"][0]["text"])
+            self.assertIn("any_failed=false", results["agent-a"]["content"][0]["text"])
+            self.assertIn("any_failed=false", results["agent-b"]["content"][0]["text"])
 
             # 6. Untagged cua_close_stream protects active leases; agent-scoped close touches only agent-a
             scoped = server.handle_tool_call("cua_close_stream", {})
@@ -1205,6 +1229,318 @@ class CuaWindowsMcpTests(unittest.TestCase):
         fg.disarm(pid=101)
         self.assertNotIn(101, fg._tokens_by_pid)
         self.assertEqual(fg._tokens_by_pid.get(202), 2)
+
+    def test_foreground_batch_hold_lookahead_key_chain_coord_select_and_menubutton_role(self):
+        from unittest.mock import patch
+        import win_batch
+        import win_cache
+
+        self.assertEqual(win_cache.simplify_role("MenuButton"), "combobox")
+        self.assertEqual(win_cache.simplify_role("AXMenuButton"), "combobox")
+
+        fg_click_chain = [
+            {"type": "click", "x": 100, "y": 100, "foreground": True},
+            {"type": "wait_ms", "ms": 250},
+            {"type": "click", "x": 100, "y": 140, "foreground": True},
+            {"type": "wait_ms", "ms": 400},
+        ]
+        self.assertTrue(win_batch.should_hold_foreground_after_step(fg_click_chain, 0, True))
+        self.assertTrue(win_batch.should_hold_foreground_after_step(fg_click_chain, 1, True))
+        self.assertFalse(win_batch.should_hold_foreground_after_step(fg_click_chain, 2, True))
+        self.assertFalse(win_batch.should_hold_foreground_after_step(fg_click_chain, 0, False))
+
+        fg_key_chain = [
+            {"type": "click", "x": 100, "y": 100, "foreground": True},
+            {"type": "wait_ms", "ms": 20},
+            {"type": "key", "value": "down"},
+            {"type": "key", "value": "return"},
+        ]
+        self.assertTrue(win_batch.should_hold_foreground_after_step(fg_key_chain, 0, True))
+        self.assertTrue(win_batch.should_hold_foreground_after_step(fg_key_chain, 2, True))
+        self.assertFalse(win_batch.should_hold_foreground_after_step(fg_key_chain, 3, True))
+
+        long_wait_chain = [
+            {"type": "click", "x": 100, "y": 100, "foreground": True},
+            {"type": "wait_ms", "ms": 2500},
+            {"type": "click", "x": 100, "y": 140, "foreground": True},
+        ]
+        self.assertFalse(win_batch.should_hold_foreground_after_step(long_wait_chain, 0, True))
+
+        # Execute fg click -> short wait -> down -> return and verify focus stays held until the end of the chain
+        cua_fg = make_fake_cua_mod()
+        cua_fg.current_fg = 9999
+        cua_fg.get_idle_ms = lambda: 2000
+        cua_fg._parse_key_chord = lambda spec: ([], spec.strip().lower())
+        cua_fg._resolve_windows_vk = lambda _u32, tok: (0x28 if tok == "down" else 0x0D, [])
+        click_calls = []
+        key_calls = []
+        srv_fg = win_mcp.CuaWindowsServer(cua_mod=cua_fg, uia_worker=FakeUIAWorker([]))
+        try:
+            with (
+                patch.object(win_batch, "sendinput_click", side_effect=lambda x, y, *a, **kw: click_calls.append((x, y)) or True),
+                patch.object(win_batch, "sendinput_key_chord", side_effect=lambda _c, spec, **kw: key_calls.append(spec) or True),
+            ):
+                res = srv_fg.handle_tool_call(
+                    "cua_act",
+                    {"window_id": 4242, "actions": fg_key_chain, "observe_after": False, "image": "never", "settle_ms": 0},
+                )
+        finally:
+            srv_fg.close()
+        txt = res["content"][0]["text"]
+        self.assertIn("any_failed=false", txt)
+        self.assertEqual(len(click_calls), 1)
+        self.assertEqual(key_calls, ["down", "return"])
+        # Activated target window 4242 ONCE at step 0 and restored prev_fg 9999 ONCE at the end of step 3
+        self.assertEqual(cua_fg.restored_fg, [4242, 9999])
+
+        # Chained foreground click -> foreground scroll -> foreground click must reuse batch_fg without deadlocking hid_lock
+        cua_sc = make_fake_cua_mod()
+        cua_sc.current_fg = 9999
+        cua_sc.get_idle_ms = lambda: 2000
+        sc_clicks = []
+        sc_scrolls = []
+        srv_sc = win_mcp.CuaWindowsServer(cua_mod=cua_sc, uia_worker=FakeUIAWorker([]))
+        try:
+            with (
+                patch.object(win_batch, "sendinput_click", side_effect=lambda x, y, *a, **kw: sc_clicks.append((x, y)) or True),
+                patch.object(win_batch, "sendinput_scroll", side_effect=lambda x, y, dy, dx: sc_scrolls.append((x, y, dy, dx)) or True),
+            ):
+                res_sc = srv_sc.handle_tool_call(
+                    "cua_act",
+                    {
+                        "window_id": 4242,
+                        "actions": [
+                            {"type": "click", "x": 100, "y": 100, "foreground": True},
+                            {"type": "scroll", "x": 100, "y": 140, "delta": -3, "foreground": True},
+                            {"type": "click", "x": 100, "y": 180, "foreground": True},
+                        ],
+                        "observe_after": False,
+                        "image": "never",
+                        "settle_ms": 0,
+                    },
+                )
+        finally:
+            srv_sc.close()
+        self.assertIn("any_failed=false", res_sc["content"][0]["text"])
+        self.assertEqual(len(sc_clicks), 2)
+        self.assertEqual(len(sc_scrolls), 1)
+        self.assertEqual(cua_sc.restored_fg, [4242, 9999])
+
+        # Coordinate-based select trigger works without an AX id/query on custom DOM dropdowns
+        cua_sel = make_fake_cua_mod()
+        combo_items = [
+            {"id": "e1", "role": "MenuItem", "label": "Programming", "value": "", "bounds": [100, 140, 160, 26], "runtime_id": "99.1"},
+        ]
+        srv_sel = win_mcp.CuaWindowsServer(cua_mod=cua_sel, uia_worker=FakeUIAWorker(combo_items))
+        try:
+            res_sel = srv_sel.handle_tool_call(
+                "cua_act",
+                {
+                    "window_id": 4242,
+                    "actions": [{"type": "select", "x": 120, "y": 100, "option": "Programming"}],
+                    "observe_after": False,
+                    "image": "never",
+                    "settle_ms": 0,
+                },
+            )
+            self.assertIn("any_failed=false", res_sel["content"][0]["text"])
+            self.assertIn("tier=tier1_uia_select", res_sel["content"][0]["text"])
+            self.assertEqual(len(cua_sel.dispatched), 1)
+            self.assertEqual(cua_sel.dispatched[0][1]["type"], "click")
+        finally:
+            srv_sel.close()
+
+    def test_scroll_silent_drop_fallback_budget_defaults_and_uia_worker_helpers(self):
+        import inspect
+        from unittest.mock import patch
+        import win_batch
+        import win_uia
+
+        # Raised AX element & node budget defaults matching dense SPA portal rescue
+        sig_full = inspect.signature(win_uia.PersistentUIAWorker.extract_full)
+        self.assertEqual(sig_full.parameters["max_nodes"].default, 3200)
+        self.assertEqual(sig_full.parameters["max_elements"].default, 180)
+
+        # Case A: background scroll that visually moves the page stays strictly Tier 3 (zero foreground escalation)
+        cua_moved = make_fake_cua_mod()
+        cua_moved.current_fg = 9999
+        cua_moved.get_idle_ms = lambda: 2000
+        frame_idx = [0]
+
+        def _changing_capture(_wid):
+            frame_idx[0] += 1
+            tone = 32 if frame_idx[0] == 1 else 210
+            return Image.new("RGBA", (1600, 900), (tone, 64, 128, 255))
+
+        cua_moved._capture_window_image = _changing_capture
+        fg_scrolls_a = []
+        srv_a = win_mcp.CuaWindowsServer(cua_mod=cua_moved, uia_worker=FakeUIAWorker([]))
+        try:
+            with patch.object(win_batch, "sendinput_scroll", side_effect=lambda x, y, dy, dx: fg_scrolls_a.append((x, y, dy, dx)) or True):
+                res_a = srv_a.handle_tool_call(
+                    "cua_act",
+                    {
+                        "window_id": 4242,
+                        "actions": [{"type": "scroll", "delta": -4}],
+                        "observe_after": False,
+                        "image": "never",
+                        "settle_ms": 0,
+                    },
+                )
+        finally:
+            srv_a.close()
+        self.assertIn("tier=tier3_win32_scroll", res_a["content"][0]["text"])
+        self.assertEqual(fg_scrolls_a, [])
+
+        # Case B: background scroll silently dropped (identical pixels) escalates to Tier 4 foreground scroll
+        cua_drop = make_fake_cua_mod()
+        cua_drop.current_fg = 9999
+        cua_drop.get_idle_ms = lambda: 2000
+        fg_scrolls_b = []
+        srv_b = win_mcp.CuaWindowsServer(cua_mod=cua_drop, uia_worker=FakeUIAWorker([]))
+        try:
+            with patch.object(win_batch, "sendinput_scroll", side_effect=lambda x, y, dy, dx: fg_scrolls_b.append((x, y, dy, dx)) or True):
+                res_b = srv_b.handle_tool_call(
+                    "cua_act",
+                    {
+                        "window_id": 4242,
+                        "actions": [{"type": "scroll", "delta": -4}],
+                        "observe_after": False,
+                        "image": "never",
+                        "settle_ms": 0,
+                    },
+                )
+        finally:
+            srv_b.close()
+        self.assertIn("any_failed=false", res_b["content"][0]["text"])
+        self.assertIn("tier=tier4_foreground_scroll", res_b["content"][0]["text"])
+        self.assertEqual(len(fg_scrolls_b), 1)
+        self.assertEqual(fg_scrolls_b[0][2], -240)
+        self.assertEqual(cua_drop.restored_fg, [4242, 9999])
+
+        # Case C: allow_activate=False never escalates even when pixels stay identical
+        cua_noact = make_fake_cua_mod()
+        fg_scrolls_c = []
+        srv_c = win_mcp.CuaWindowsServer(cua_mod=cua_noact, uia_worker=FakeUIAWorker([]))
+        try:
+            with patch.object(win_batch, "sendinput_scroll", side_effect=lambda x, y, dy, dx: fg_scrolls_c.append((x, y, dy, dx)) or True):
+                res_c = srv_c.handle_tool_call(
+                    "cua_act",
+                    {
+                        "window_id": 4242,
+                        "actions": [{"type": "scroll", "delta": -4}],
+                        "allow_activate": False,
+                        "observe_after": False,
+                        "image": "never",
+                        "settle_ms": 0,
+                    },
+                )
+        finally:
+            srv_c.close()
+        self.assertIn("tier=tier3_win32_scroll", res_c["content"][0]["text"])
+        self.assertEqual(fg_scrolls_c, [])
+
+        if sys.platform == "win32":
+            ps_script = WINDOWS_MCP_DIR / "uia_worker.ps1"
+            ps_check = (
+                f"$err=$null; $ast=[System.Management.Automation.Language.Parser]::ParseFile('{str(ps_script)}',[ref]$null,[ref]$err); "
+                "if ($err.Count -gt 0) { throw ('ParseErrors: ' + ($err -join '; ')) }; "
+                "$fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-RectMovedForScroll' }, $true) | Select-Object -First 1; "
+                "Invoke-Expression $fn.Extent.Text; "
+                "Add-Type -AssemblyName WindowsBase; "
+                "$r0 = New-Object System.Windows.Rect(100,200,80,24); "
+                "$r1 = New-Object System.Windows.Rect(100,201,80,24); "
+                "$rv = New-Object System.Windows.Rect(100,140,80,24); "
+                "$rh = New-Object System.Windows.Rect(180,200,80,24); "
+                "if (Test-RectMovedForScroll $r0 $r0 $true) { throw 'zero_move' }; "
+                "if (Test-RectMovedForScroll $r0 $r1 $true) { throw 'sub2px_jitter' }; "
+                "if (-not (Test-RectMovedForScroll $r0 $rv $true)) { throw 'vert_move' }; "
+                "if (Test-RectMovedForScroll $r0 $rh $true) { throw 'wrong_axis' }; "
+                "if (-not (Test-RectMovedForScroll $r0 $rh $false)) { throw 'horiz_move' }; "
+                "Write-Output 'PS_OK'"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_check],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            self.assertIn("PS_OK", proc.stdout)
+
+    def test_button_combobox_lookup_fallback_and_role_relaxed_closest_matches(self):
+        import win_cache
+
+        cache = win_cache.ElementCache()
+        cache.set_entries(
+            4242,
+            [
+                {"role": "MenuButton", "label": "Export", "value": "", "bounds": [100, 120, 90, 28], "enabled": True},
+                {"role": "Button", "label": "Save", "value": "", "bounds": [200, 120, 80, 28], "enabled": True},
+                {"role": "ComboBox", "label": "Save", "value": "Draft", "bounds": [300, 120, 100, 28], "enabled": True},
+            ],
+            preserve_ids=False,
+        )
+        # Strict Button match still wins over ComboBox when both share label
+        save_hit = cache.lookup(4242, query="Save", role="button")
+        self.assertIsNotNone(save_hit)
+        self.assertEqual(save_hit["norm_role"], "button")
+
+        # Secondary fallback matches <button aria-haspopup="menu"> exposed as MenuButton/ComboBox
+        export_hit = cache.lookup(4242, query="Export", role="button")
+        self.assertIsNotNone(export_hit)
+        self.assertEqual(export_hit["id"], "e1")
+        self.assertEqual(export_hit["norm_role"], "combobox")
+
+        # Role-relaxed closest_matches surfaces nearby controls when strict role filter has zero hits
+        closest = cache.closest_matches(4242, query="Export", role="link")
+        self.assertTrue(closest)
+        self.assertIn('e1 combobox "Export"', closest[0])
+
+        # Coordinate click on a populated web page (>=3 AX entries) must NOT double-click via micro-hop fallback
+        cua_no_dbl = make_fake_cua_mod()
+        web_items = [
+            {"role": "Button", "label": f"Btn {i}", "value": "", "bounds": [100 + i * 80, 120, 64, 28], "enabled": True, "in_web_content": True}
+            for i in range(4)
+        ]
+        srv_web = win_mcp.CuaWindowsServer(cua_mod=cua_no_dbl, uia_worker=FakeUIAWorker(web_items))
+        try:
+            srv_web.handle_tool_call("cua_observe", {"window_id": 4242, "image": False})
+            res_xy = srv_web.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "click", "x": 140, "y": 134}], "observe_after": False, "image": "never", "settle_ms": 0},
+            )
+            self.assertIn("tier=tier3_win32_msg", res_xy["content"][0]["text"])
+            self.assertEqual(len(cua_no_dbl.micro_hops), 0)
+        finally:
+            srv_web.close()
+
+        # Non-browser native toolbar-canvas app (>=3 non-web controls) still escalates unchanged coordinate canvas clicks
+        cua_paint = make_fake_cua_mod()
+        _orig_paint_list = cua_paint.list_windows
+
+        def _paint_list():
+            wins = _orig_paint_list()
+            for w in wins:
+                w["app"] = "mspaint"
+            return wins
+
+        cua_paint.list_windows = _paint_list
+        toolbar_items = [
+            {"role": "Button", "label": f"Tool {i}", "value": "", "bounds": [20 + i * 60, 10, 50, 28], "enabled": True, "in_web_content": False}
+            for i in range(4)
+        ]
+        srv_paint = win_mcp.CuaWindowsServer(cua_mod=cua_paint, uia_worker=FakeUIAWorker(toolbar_items))
+        try:
+            srv_paint.handle_tool_call("cua_observe", {"window_id": 4242, "image": False})
+            res_canvas = srv_paint.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "click", "x": 400, "y": 300}], "observe_after": False, "image": "never", "settle_ms": 0},
+            )
+            self.assertIn("tier=tier4_micro_hop", res_canvas["content"][0]["text"])
+            self.assertEqual(len(cua_paint.micro_hops), 1)
+        finally:
+            srv_paint.close()
 
 
 @unittest.skipUnless(sys.platform == "win32", "Requires Windows desktop")
@@ -1364,7 +1700,7 @@ class LiveWindowsMcpIntegrationTests(unittest.TestCase):
                 },
             )
             neg_text = neg["result"]["content"][0]["text"]
-            self.assertIn("any_failed=True", neg_text)
+            self.assertIn("any_failed=true", neg_text)
             self.assertIn("tier=target_not_found", neg_text)
             self.assertIn("tier=skipped_after_failure", neg_text)
 
@@ -1380,6 +1716,171 @@ class LiveWindowsMcpIntegrationTests(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
             self.assertEqual(rc, 0)
+
+
+class Phase1To3HardeningAndParityTests(unittest.TestCase):
+    def test_schema_json_single_source_of_truth_and_typed_properties(self):
+        schema_path = WINDOWS_MCP_DIR.parent / "schema.json"
+        canonical = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(win_mcp.MCP_TOOLS_SCHEMA, canonical)
+        by_name = {t["name"]: t for t in canonical}
+        self.assertEqual(list(by_name.keys()), ["cua_windows", "cua_observe", "cua_act", "cua_close_stream"])
+        act_props = by_name["cua_act"]["inputSchema"]["properties"]["actions"]["items"]["properties"]
+        for expected_key in ("steps_per_segment", "timeout_ms", "text", "key", "element", "click", "curve"):
+            self.assertIn(expected_key, act_props, f"Missing action schema key: {expected_key}")
+
+    def test_strict_text_matching_rejects_mid_string_typo_and_redacts_secrets(self):
+        expected = "The quick brown fox jumps over the lazy dog inside the peaceful meadow."
+        typo_middle = "The quick brown fox jumps over Xhe lazy dog inside the peaceful meadow."
+        self.assertTrue(win_input.text_value_matches(expected, expected))
+        self.assertFalse(win_input.text_value_matches(typo_middle, expected))
+        self.assertTrue(win_input.text_value_matches("https://example.com/", "https://example.com"))
+        self.assertTrue(win_input.text_value_matches("hello\u00a0world\r\nline2", "hello world\nline2"))
+
+        mismatch = win_input.describe_text_mismatch(typo_middle, expected, is_secret=False)
+        self.assertIn("diff_at=31", mismatch)
+        self.assertIn("exp=", mismatch)
+        self.assertIn("act=", mismatch)
+
+        secret_mismatch = win_input.describe_text_mismatch("superSecret123", "superSecret999", is_secret=True)
+        self.assertIn("expected_len=14", secret_mismatch)
+        self.assertIn("actual_len=14", secret_mismatch)
+        self.assertNotIn("superSecret", secret_mismatch)
+
+    def test_url_app_and_safe_image_path_validation(self):
+        self.assertEqual(win_input.validate_open_url("https://example.com/a?b=1"), "https://example.com/a?b=1")
+        self.assertEqual(win_input.validate_open_url("about:blank"), "about:blank")
+        self.assertEqual(win_input.validate_open_url(""), "about:blank")
+        for bad_url in ("javascript:alert(1)", "file:///etc/passwd", "-new-window", "https://ex.com\nfoo", "ftp://example.com"):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_url!r}"):
+                win_input.validate_open_url(bad_url)
+
+        self.assertEqual(win_input.validate_open_app("chrome"), "chrome")
+        for bad_app in ("-evil", "app\x00name", ""):
+            with self.assertRaises(ValueError):
+                win_input.validate_open_app(bad_app)
+
+        import win_capture
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_png = root / "shot.png"
+            self.assertEqual(win_capture.validate_safe_image_output_path(good_png), good_png.resolve())
+            with self.assertRaises(ValueError):
+                win_capture.validate_safe_image_output_path(root / "evil.sh")
+            target = root / "real.png"
+            target.write_bytes(b"png")
+            link = root / "link.png"
+            try:
+                link.symlink_to(target)
+                with self.assertRaises(ValueError):
+                    win_capture.validate_safe_image_output_path(link)
+                # Nested ancestor symlink must also be rejected even when leaf dir exists inside target
+                real_sub = root / "real_dir" / "existing_sub"
+                real_sub.mkdir(parents=True)
+                dir_link = root / "sym_ancestor"
+                dir_link.symlink_to(root / "real_dir")
+                with self.assertRaises(ValueError):
+                    win_capture.validate_safe_image_output_path(dir_link / "existing_sub" / "shot.png")
+            except (OSError, NotImplementedError):
+                pass
+
+        # Fail-fast save_path / collage_path returns isError=True before capturing or mutating UI
+        cua_mod = make_fake_cua_mod()
+        srv = win_mcp.CuaWindowsServer(cua_mod=cua_mod, uia_worker=FakeUIAWorker())
+        with tempfile.TemporaryDirectory() as td2:
+            bad_sh = str(Path(td2) / "bad.sh")
+            res_obs = srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": True, "save_path": bad_sh})
+            self.assertTrue(res_obs["isError"])
+            res_act = srv.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "click", "x": 10, "y": 10}], "collage_path": bad_sh},
+            )
+            self.assertTrue(res_act["isError"])
+            self.assertEqual(len(cua_mod.dispatched), 0)
+
+    def test_submit_withholds_return_when_readback_mismatch_persists(self):
+        import win_batch
+        from unittest.mock import patch
+
+        cua_mod = make_fake_cua_mod()
+        items = [
+            {"id": "e1", "role": "Edit", "label": "Title", "value": "", "bounds": [20, 40, 240, 28], "runtime_id": "1.1", "in_web_content": True},
+        ]
+
+        class CorruptingReadbackUIA(FakeUIAWorker):
+            def act_detailed(self, wid, eid=None, runtime_id=None, kind="read_state", **kw):
+                if kind == "read_state":
+                    return {"ok": True, "value": "Corrupted Value!", "focused": True, "is_password": False}
+                return super().act_detailed(wid, eid=eid, runtime_id=runtime_id, kind=kind, **kw)
+
+        srv = win_mcp.CuaWindowsServer(cua_mod=cua_mod, uia_worker=CorruptingReadbackUIA(items))
+        srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": False})
+        with (
+            patch.object(win_batch, "is_live_win32", return_value=True),
+            patch.object(win_batch, "wait_for_keyboard_idle", return_value=True),
+            patch.object(win_batch, "win32_background_click", return_value=True),
+            patch.object(win_batch, "win32_background_type", return_value=True),
+        ):
+            res = srv.handle_tool_call(
+                "cua_act",
+                {
+                    "window_id": 4242,
+                    "actions": [{"type": "type", "id": "e1", "value": "Expected Clean Value", "submit": True}],
+                    "observe_after": False,
+                    "image": "never",
+                    "settle_ms": 0,
+                },
+            )
+        txt = res["content"][0]["text"]
+        self.assertIn("any_failed=true", txt)
+        self.assertIn("diff_at=", txt)
+        return_keys = [act for _, act in cua_mod.dispatched if act.get("type") == "key" and act.get("key") == "return"]
+        self.assertEqual(return_keys, [], f"Must not press Return on corrupted readback: {cua_mod.dispatched}")
+
+    def test_stroke_curve_ease_vs_linear_scroll_to_root_origin_and_engine_contract(self):
+        import win_sendinput
+
+        lin = win_sendinput.build_stroke_samples([(0, 0), (100, 0)], steps_per_segment=10, linear=True)
+        eased = win_sendinput.build_stroke_samples([(0, 0), (100, 0)], steps_per_segment=10, linear=False)
+        self.assertEqual(lin[0], (10, 0))
+        self.assertEqual(lin[-1], (100, 0))
+        self.assertEqual(eased[-1], (100, 0))
+        self.assertLess(eased[0][0], lin[0][0])
+
+        # scroll_to uses root_origin without NameError and succeeds via UIA AXScrollToVisible
+        cua_mod = make_fake_cua_mod()
+        items = [
+            {"id": "e1", "role": "Button", "label": "Top Button", "value": "", "bounds": [20, 40, 100, 30], "runtime_id": "1.1"},
+            {"id": "e2", "role": "Button", "label": "Bottom Save", "value": "", "bounds": [20, 620, 120, 32], "runtime_id": "1.2"},
+        ]
+        worker = FakeUIAWorker(items)
+        srv = win_mcp.CuaWindowsServer(cua_mod=cua_mod, uia_worker=worker)
+        srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": False, "max_edge": 4096})
+
+        res_st = srv.handle_tool_call(
+            "cua_act",
+            {
+                "window_id": 4242,
+                "actions": [{"type": "scroll_to", "query": "Bottom Save"}],
+                "observe_after": False,
+                "image": "never",
+                "settle_ms": 0,
+            },
+        )
+        self.assertIn("any_failed=false", res_st["content"][0]["text"])
+        self.assertIn("tier=tier1_uia_scroll_to", res_st["content"][0]["text"])
+
+        # validate_win32_engine_contract accepts real window_cua and rejects incomplete stub
+        real_mod = win_mcp.load_window_cua()
+        self.assertIs(win_mcp.validate_win32_engine_contract(real_mod), real_mod)
+
+        class IncompleteStub:
+            list_windows = staticmethod(lambda: [])
+
+        with self.assertRaises(ImportError) as err:
+            win_mcp.validate_win32_engine_contract(IncompleteStub())
+        self.assertIn("_capture_window_image", str(err.exception))
 
 
 if __name__ == "__main__":

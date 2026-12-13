@@ -279,35 +279,69 @@ class WindowCuaTests(unittest.TestCase):
     def test_select_file_in_dialog_automates_macos_and_windows_paths_without_folder_browsing(self):
         book_file = self.root / "cover.png"
         book_file.write_bytes(b"png-bytes")
-        cua_calls = []
 
-        def fake_cua_call(tool_name, args_dict, **kwargs):
-            cua_calls.append((tool_name, args_dict))
-            return {"isError": False}
+        class FakeSelectClient:
+            def __init__(self, fail_lease: bool = False):
+                self.fail_lease = fail_lease
+                self.calls = []
 
+            def has_inspected(self, wid):
+                return int(wid) == 42
+
+            def act(self, wid, actions, allow_activate=False, timeout=20.0):
+                self.calls.append((int(wid), list(actions), allow_activate))
+                if self.fail_lease:
+                    return {
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                "wid=42 executed=1 any_failed=true\n"
+                                "  - select_file: ok=false tier=window_owned_by_other_agent\n"
+                                "--- WINDOW LEASE CONFLICT ---\n"
+                                "Window 42 is actively leased by another agent (owner=kdp-1)."
+                            ),
+                        }],
+                        "isError": False,
+                    }
+                return {"content": [{"type": "text", "text": "wid=42 executed=1 any_failed=false\n  - select_file: ok=true tier=tier3_ax_select_file"}], "isError": False}
+
+        # Native macOS cua select_file is tried FIRST with atomic trigger id, never calling osascript or touching clipboard
+        native_ok = FakeSelectClient()
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
             patch.object(window_cua, "resolve_macos_pid_for_window", return_value=777),
-            patch.object(window_cua, "_write_clipboard_text", return_value=False),
-            patch.object(window_cua, "_cua_call", side_effect=fake_cua_call),
-            patch.object(window_cua.time, "sleep"),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=native_ok),
+            patch.object(window_cua, "_write_clipboard_text") as clip_mock,
+            patch.object(window_cua.subprocess, "run") as sub_mock,
         ):
-            info = window_cua.select_file_in_dialog(42, str(book_file))
-        self.assertEqual(info["method"], "cua_driver_go_to_file")
-        self.assertEqual(cua_calls[0][0], "hotkey")
-        self.assertEqual(cua_calls[0][1]["keys"], ["cmd", "shift", "g"])
-        self.assertEqual(cua_calls[1][0], "type_text")
-        self.assertEqual(cua_calls[1][1]["text"], str(book_file.resolve()))
-        self.assertEqual(cua_calls[2][0], "press_key")
-        self.assertEqual(cua_calls[2][1]["key"], "return")
-        self.assertEqual(cua_calls[3][0], "press_key")
-        self.assertEqual(cua_calls[3][1]["key"], "return")
+            info = window_cua.select_file_in_dialog(42, str(book_file), trigger_cua_id="e7", agent_id="kdp-1")
+        self.assertEqual(info["method"], "native_macos_cua_select_file")
+        self.assertEqual(native_ok.calls[0][1][0], {"type": "select_file", "path": str(book_file.resolve()), "id": "e7"})
+        self.assertTrue(native_ok.calls[0][2])
+        clip_mock.assert_not_called()
+        sub_mock.assert_not_called()
 
+        # Lease conflict raises immediately instead of falling through to osascript
+        native_conflict = FakeSelectClient(fail_lease=True)
+        with (
+            patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "resolve_macos_pid_for_window", return_value=777),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=native_conflict),
+            patch.object(window_cua.subprocess, "run") as sub_conflict_mock,
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                window_cua.select_file_in_dialog(42, str(book_file))
+        self.assertIn("WINDOW LEASE CONFLICT", str(ctx.exception))
+        self.assertIn("window_owned_by_other_agent", str(ctx.exception))
+        sub_conflict_mock.assert_not_called()
+
+        # osascript fallback works cleanly when native macOS cua binary is unavailable
         clipboard_writes = []
         restored_focus = []
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
             patch.object(window_cua, "resolve_macos_pid_for_window", return_value=777),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=None),
             patch.object(window_cua, "get_foreground_window", return_value=500),
             patch.object(window_cua, "restore_foreground_window", side_effect=lambda w: restored_focus.append(w)),
             patch.object(window_cua, "_read_clipboard_text", return_value="original-clip"),
@@ -364,8 +398,6 @@ class WindowCuaTests(unittest.TestCase):
 
         with (
             patch.object(window_cua, "current_platform", return_value="windows"),
-            patch.object(window_cua, "_move_virtual_cursor", return_value=True),
-            patch.object(window_cua, "_cua_call", return_value=None),
             patch.object(window_cua, "_invoke_windows_uia_action", side_effect=lambda wid, rid, kind, **kw: invoked.append((wid, rid, kind, kw.get("value"))) or True),
             patch.object(window_cua.ctypes, "windll", create=True) as windll_mock,
         ):
@@ -412,8 +444,6 @@ class WindowCuaTests(unittest.TestCase):
         window_cua.save_window_snapshot(78, {"window_id": 78, "elements": web_only_elements}, cache_dir=cache_dir)
         with (
             patch.object(window_cua, "current_platform", return_value="windows"),
-            patch.object(window_cua, "_move_virtual_cursor", return_value=True),
-            patch.object(window_cua, "_cua_call", return_value=None),
             patch.object(window_cua, "_read_clipboard_text", return_value="prior-user-clip"),
             patch.object(window_cua, "_write_clipboard_text", side_effect=lambda v: clip_history.append(v) or True),
             patch.object(window_cua.ctypes, "windll", create=True) as windll_paste,
@@ -438,8 +468,8 @@ class WindowCuaTests(unittest.TestCase):
         posted_keys = []
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=None),
             patch.object(window_cua, "resolve_macos_pid_for_window", return_value=555),
-            patch.object(window_cua, "_cua_call", return_value=None),
             patch.object(window_cua, "_post_macos_key_to_pid", side_effect=lambda pid, kc, mods=None: posted_keys.append((pid, kc, mods)) or True),
         ):
             window_cua.dispatch_window_action(555, {"type": "key", "key": "cmd+shift+g"}, cache_dir=cache_dir)
@@ -461,6 +491,7 @@ class WindowCuaTests(unittest.TestCase):
             patch.object(window_cua, "get_foreground_window", return_value=500),
             patch.object(window_cua, "get_cursor_pos", return_value=(100, 200)),
             patch.object(window_cua, "get_idle_ms", return_value=2500),
+            patch.object(window_cua, "_get_physical_keyboard_idle_ms", return_value=2500),
             patch.object(window_cua, "restore_foreground_window", side_effect=lambda wid: focus_calls.append(wid)),
             patch.object(window_cua, "set_cursor_pos", side_effect=lambda pos: cursor_calls.append(pos)),
             patch.object(window_cua, "dispatch_window_action"),
@@ -476,6 +507,7 @@ class WindowCuaTests(unittest.TestCase):
             patch.object(window_cua, "get_foreground_window", return_value=500),
             patch.object(window_cua, "get_cursor_pos", side_effect=lambda: next(cursor_states)),
             patch.object(window_cua, "get_idle_ms", return_value=3000),
+            patch.object(window_cua, "_get_physical_keyboard_idle_ms", return_value=3000),
             patch.object(window_cua, "restore_foreground_window"),
             patch.object(window_cua, "set_cursor_pos"),
             patch.object(window_cua, "dispatch_window_action") as dispatch_mock,
@@ -977,8 +1009,6 @@ class WindowCuaTests(unittest.TestCase):
         with (
             patch.object(window_cua, "current_platform", return_value="windows"),
             patch.object(window_cua, "attach_interactive_desktop"),
-            patch.object(window_cua, "_move_virtual_cursor", return_value=True),
-            patch.object(window_cua, "_cua_call", return_value=None),
             patch.object(window_cua.ctypes, "windll", create=True) as wdll,
         ):
             wdll.user32 = FakeWin32Surface()
@@ -1062,6 +1092,7 @@ class WindowCuaTests(unittest.TestCase):
             patch.object(window_cua, "get_foreground_window", return_value=500),
             patch.object(window_cua, "get_cursor_pos", return_value=(100, 100)),
             patch.object(window_cua, "get_idle_ms", return_value=3000),
+            patch.object(window_cua, "_get_physical_keyboard_idle_ms", return_value=3000),
             patch.object(window_cua, "restore_foreground_window", side_effect=lambda w: focus_seq.append(w)),
             patch.object(window_cua, "set_cursor_pos"),
             patch.object(window_cua, "dispatch_window_action"),
@@ -1080,6 +1111,7 @@ class WindowCuaTests(unittest.TestCase):
             patch.object(window_cua, "get_foreground_window", return_value=500),
             patch.object(window_cua, "get_cursor_pos", return_value=(100, 100)),
             patch.object(window_cua, "get_idle_ms", return_value=3000),
+            patch.object(window_cua, "_get_physical_keyboard_idle_ms", return_value=3000),
             patch.object(window_cua, "restore_foreground_window", side_effect=lambda w: rec_focus_seq.append(w)),
             patch.object(window_cua, "set_cursor_pos"),
             patch.object(window_cua, "dispatch_window_action"),
@@ -1267,14 +1299,14 @@ class WindowCuaTests(unittest.TestCase):
         clicked_calls = []
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=None),
             patch.object(window_cua, "resolve_macos_pid_for_window", return_value=555),
             patch.object(window_cua, "extract_window_elements", return_value=page_elems),
-            patch.object(window_cua, "_cua_call", side_effect=lambda tool, args, **kw: clicked_calls.append((tool, args)) or {"isError": False}),
+            patch.object(window_cua, "_perform_macos_native_ax_action", side_effect=lambda pid, wid, elem, kind, **kw: clicked_calls.append((elem["label"], kind, kw.get("action_name"))) or True),
         ):
             meta = window_cua.dispatch_window_action(42, {"type": "click", "query": "Save", "role": "button"}, cache_dir=cache_dir)
         self.assertEqual(meta["center"], [280, 216])
-        self.assertEqual(clicked_calls[-1][1].get("element_token"), "tok-save")
-        self.assertEqual(clicked_calls[-1][1].get("action"), "press")
+        self.assertEqual(clicked_calls[-1], ("Save", "click", "AXPress"))
 
     def test_macos_axpress_first_focus_pid_idle_hid_tmp_sweep_and_retina_scale(self):
         cache_dir = self.root / "snapshots"
@@ -1301,8 +1333,8 @@ class WindowCuaTests(unittest.TestCase):
         call_seq = []
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=None),
             patch.object(window_cua, "resolve_macos_pid_for_window", return_value=555),
-            patch.object(window_cua, "_cua_call", return_value=None),
             patch.object(window_cua, "_perform_macos_native_ax_action", side_effect=lambda pid, wid, el, kind, **kw: call_seq.append((kind, kw.get("action_name"))) or True),
             patch.object(window_cua.subprocess, "run") as sub_mock,
         ):
@@ -1443,26 +1475,17 @@ class WindowCuaTests(unittest.TestCase):
         }
         window_cua.save_window_snapshot(42, {"window_id": 42, "elements": [elem]}, cache_dir=cache_dir)
 
-        cua_calls = []
         osascript_calls = []
         pid_text_calls = []
         pid_key_calls = []
         pid_click_calls = []
         pid_scroll_calls = []
 
-        def fake_cua(tool, args, **_kw):
-            cua_calls.append((tool, args))
-            if tool == "type_text" and "x" in args:
-                return {"ok": True}
-            if tool == "scroll":
-                return {"ok": True}
-            return None
-
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=None),
             patch.object(window_cua, "resolve_macos_pid_for_window", return_value=777),
             patch.object(window_cua, "_window_origin", return_value=(100, 200)),
-            patch.object(window_cua, "_cua_call", side_effect=fake_cua),
             patch.object(window_cua, "_perform_macos_native_ax_action", return_value=False),
             patch.object(window_cua, "_macos_ax_hit_test_press", return_value=False),
             patch.object(window_cua, "_post_macos_text_to_pid", side_effect=lambda p, t: pid_text_calls.append((p, t)) or True),
@@ -1471,26 +1494,17 @@ class WindowCuaTests(unittest.TestCase):
             patch.object(window_cua, "_dispatch_macos_scroll", side_effect=lambda *a, **kw: pid_scroll_calls.append((a, kw)) or True),
             patch.object(window_cua.subprocess, "run", side_effect=lambda *a, **kw: osascript_calls.append(a)),
         ):
-            # Web input set_value routes straight to cua-driver px type_text without move_cursor or osascript
+            # Fallback set_value, text, key, click, scroll use CoreGraphics/AX helpers and NEVER osascript
             window_cua.dispatch_window_action(42, {"type": "set_value", "element": 1, "value": "Hello"}, cache_dir=cache_dir)
-            self.assertFalse(any(t == "move_cursor" for t, _ in cua_calls))
-            self.assertTrue(any(t == "type_text" and a.get("x") == 120.0 and "element_token" not in a for t, a in cua_calls))
-
-            # Text, key, click, scroll fallbacks use CGEventPostToPid helpers and NEVER osascript
-            cua_calls.clear()
             window_cua.dispatch_window_action(42, {"type": "text", "value": "World"}, cache_dir=cache_dir)
             window_cua.dispatch_window_action(42, {"type": "key", "key": "cmd+a"}, cache_dir=cache_dir)
             window_cua.dispatch_window_action(42, {"type": "click", "x": 15, "y": 25}, cache_dir=cache_dir)
-            self.assertEqual(osascript_calls, [])
-            self.assertEqual(pid_text_calls, [(777, "World")])
-            self.assertEqual(pid_key_calls, [(777, 0, ["cmd"])])
-            self.assertEqual(pid_click_calls[0][1].get("pid"), 777)
-
-            # Large delta scroll maps to page scroll on cua-driver
-            cua_calls.clear()
             window_cua.dispatch_window_action(42, {"type": "scroll", "x": 300, "y": 400, "delta": -900}, cache_dir=cache_dir)
-            self.assertEqual(cua_calls[0][0], "scroll")
-            self.assertEqual(cua_calls[0][1]["by"], "page")
+            self.assertEqual(osascript_calls, [])
+            self.assertEqual(pid_text_calls, [(777, "Hello"), (777, "World")])
+            self.assertEqual(pid_key_calls, [(777, 0, ["cmd"])])
+            self.assertEqual(pid_click_calls[-1][1].get("pid"), 777)
+            self.assertEqual(pid_scroll_calls[-1][1].get("pid"), 777)
 
         # Background execute_batch on macOS never triggers _macos_cursor_micro_hop or captures frames when not requested
         static_frame = Image.new("RGB", (100, 100), "white")
@@ -1542,9 +1556,9 @@ class WindowCuaTests(unittest.TestCase):
         hit_calls = []
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=None),
             patch.object(window_cua, "resolve_macos_pid_for_window", return_value=555),
             patch.object(window_cua, "_window_origin", return_value=(100, 200)),
-            patch.object(window_cua, "_cua_call", return_value=None),
             patch.object(window_cua, "_macos_ax_hit_test_press", side_effect=lambda p, x, y: hit_calls.append((p, x, y)) or True),
             patch.object(window_cua, "_dispatch_macos_click") as raw_click,
         ):
@@ -1555,9 +1569,9 @@ class WindowCuaTests(unittest.TestCase):
         drag_calls = []
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=None),
             patch.object(window_cua, "resolve_macos_pid_for_window", return_value=555),
             patch.object(window_cua, "_window_origin", return_value=(10, 20)),
-            patch.object(window_cua, "_cua_call", return_value=None),
             patch.object(window_cua, "_dispatch_macos_drag", side_effect=lambda *a, **kw: drag_calls.append((a, kw))),
         ):
             window_cua.dispatch_window_action(888, {"type": "drag", "from_x": 5, "from_y": 6, "to_x": 50, "to_y": 60})
@@ -1639,10 +1653,7 @@ class WindowCuaTests(unittest.TestCase):
         self.assertEqual(queried, ["AXVisibleChildren"])
         self.assertEqual(len(released), 1)
 
-    def test_macos_extract_elements_falls_back_to_native_ax_on_sparse_driver(self):
-        sparse_driver = [
-            {"role": "AXLink", "label": "Apple Ads", "value": "", "bounds": [10, 10, 80, 20], "enabled": True, "in_web_content": True},
-        ]
+    def test_macos_extract_elements_falls_back_to_native_ax_when_native_cua_unavailable(self):
         rich_native = [
             {"role": "AXButton", "label": f"Campaign {i}", "value": "", "bounds": [10, 40 + i * 24, 120, 20], "enabled": True, "in_web_content": True}
             for i in range(15)
@@ -1650,8 +1661,8 @@ class WindowCuaTests(unittest.TestCase):
         win_list = [{"window_id": 95, "pid": 1114, "app": "Vivaldi", "bounds": [0, 0, 1400, 900]}]
         with (
             patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_extract_elements_via_native_macos_cua", return_value=None),
             patch.object(window_cua, "list_windows", return_value=win_list),
-            patch.object(window_cua, "_extract_elements_via_cua_driver", return_value=sparse_driver),
             patch.object(window_cua, "_extract_macos_elements_native_ax", return_value=rich_native),
         ):
             elems = window_cua.extract_window_elements(95, max_elements=50)
@@ -1659,6 +1670,311 @@ class WindowCuaTests(unittest.TestCase):
         self.assertEqual(len(elems), 15)
         self.assertEqual(len(queried), 1)
         self.assertEqual(queried[0]["label"], "Campaign 7")
+
+    def test_macos_foreground_burst_and_optional_query_skip(self):
+        hid_clicks = []
+        ax_calls = []
+        big_win = [{"window_id": 4717, "pid": 92955, "app": "Vivaldi", "bounds": [221, 169, 2011, 1769]}]
+        with (
+            patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_fast_window_metadata_list", return_value=big_win),
+            patch.object(window_cua, "resolve_macos_pid_for_window", return_value=92955),
+            patch.object(window_cua, "_perform_macos_native_ax_action", side_effect=lambda *a, **kw: ax_calls.append(a) or True),
+            patch.object(window_cua, "_dispatch_macos_click", side_effect=lambda *a, **kw: hid_clicks.append((a, kw)) or True),
+        ):
+            # foreground-burst dispatches real HID click at absolute window coords (pid=0) bypassing AXPress
+            window_cua.dispatch_window_action(
+                4717,
+                {"type": "click", "x": 780, "y": 837, "button": "left", "double": False},
+                mode="foreground-burst",
+            )
+            self.assertEqual(ax_calls, [])
+            self.assertEqual(hid_clicks[-1][0], (221 + 780, 169 + 837))
+            self.assertEqual(hid_clicks[-1][1]["pid"], 0)
+
+        # required=False survives validate_actions and skips missing query cleanly
+        validated = window_cua.validate_actions([{"type": "click", "query": "MissingOpt", "required": False}])
+        self.assertIs(validated[0]["required"], False)
+        with patch.object(window_cua, "_resolve_action_selector", side_effect=ValueError("not found")):
+            meta = window_cua.dispatch_window_action(4717, validated[0])
+        self.assertTrue(meta.get("skipped"))
+
+    def test_macos_native_cua_backend_extract_dispatch_scroll_scaling_and_error_propagation(self):
+        self.assertEqual(window_cua._macos_scroll_delta_to_lines(-15), -15)
+        self.assertEqual(window_cua._macos_scroll_delta_to_lines(8), 8)
+        self.assertEqual(window_cua._macos_scroll_delta_to_lines(-120), -3)
+        self.assertEqual(window_cua._macos_scroll_delta_to_lines(-240), -6)
+        self.assertEqual(window_cua._macos_scroll_delta_to_lines(600), 15)
+
+        class FakeNativeClient:
+            def __init__(self):
+                self.inspected = set()
+                self.act_calls = []
+                self.fail_next = False
+
+            def has_inspected(self, wid):
+                return int(wid) in self.inspected
+
+            def inspect_window(self, wid, max_elements=180):
+                self.inspected.add(int(wid))
+                return {
+                    "window_id": int(wid),
+                    "elements": [
+                        {
+                            "id": "e1",
+                            "role": "AXPopUpButton",
+                            "label": "Export",
+                            "value": "",
+                            "bounds": [420, 180, 90, 28],
+                            "enabled": True,
+                            "selected": False,
+                            "in_web_content": True,
+                            "is_tab": False,
+                        },
+                        {
+                            "id": "e2",
+                            "role": "AXMenuItem",
+                            "label": "Download CSV",
+                            "value": "",
+                            "bounds": [420, 214, 140, 28],
+                            "enabled": True,
+                            "selected": False,
+                            "in_web_content": True,
+                            "is_tab": False,
+                        },
+                    ],
+                }
+
+            def act(self, wid, actions, allow_activate=False, timeout=20.0):
+                self.act_calls.append((int(wid), list(actions), allow_activate))
+                if self.fail_next:
+                    self.fail_next = False
+                    return {
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                "window_id=77 any_failed=true\n"
+                                "  - click: ok=false tier=window_owned_by_other_agent\n"
+                                "--- WINDOW LEASE CONFLICT ---\n"
+                                "Window 77 is actively leased by another agent (owner=kdp-batch1).\n"
+                                "--- AX TREE ---\n"
+                                "e1 button \"Export\""
+                            ),
+                        }],
+                        "isError": False,
+                    }
+                return {"content": [{"type": "text", "text": "window_id=77 any_failed=false\n  - click: ok=true tier=tier3_skylight_bg"}], "isError": False}
+
+        fake_client = FakeNativeClient()
+        with (
+            patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "_get_native_macos_cua_client", return_value=fake_client),
+            patch.object(window_cua, "_dispatch_macos_click") as legacy_click,
+        ):
+            elems = window_cua.extract_window_elements(77, max_elements=50)
+            self.assertEqual(len(elems), 2)
+            self.assertEqual(elems[0]["cua_id"], "e1")
+            self.assertEqual(elems[1]["label"], "Download CSV")
+
+            # Coordinate click goes through native cua_act (never raw CGEventPostToPid)
+            window_cua.dispatch_window_action(77, {"type": "click", "x": 850, "y": 540, "button": "left", "double": False})
+            self.assertEqual(fake_client.act_calls[-1][1][0], {"type": "click", "button": "left", "double": False, "x": 850, "y": 540})
+
+            # Scroll converts Win32 wheel delta -240 into -6 line units
+            window_cua.dispatch_window_action(77, {"type": "scroll", "x": 850, "y": 540, "delta": -240})
+            self.assertEqual(fake_client.act_calls[-1][1][0], {"type": "scroll", "delta": -6, "x": 850, "y": 540})
+
+            # set_value maps to native cua type(clear=True) so React/web inputs get real keystrokes
+            window_cua.dispatch_window_action(77, {"type": "set_value", "x": 200, "y": 300, "value": "hello", "submit": True})
+            self.assertEqual(
+                fake_client.act_calls[-1][1][0],
+                {"type": "type", "value": "hello", "clear": True, "submit": True, "x": 200, "y": 300},
+            )
+
+            # Query-resolved element from live native inspect reuses cached cua_id directly
+            window_cua.dispatch_window_action(77, {"type": "click", "query": "Download CSV", "button": "left", "double": False})
+            self.assertEqual(fake_client.act_calls[-1][1][0]["id"], "e2")
+
+            # Native cua failure preserves failing step line & WINDOW LEASE CONFLICT banner (never truncates to line 1!)
+            fake_client.fail_next = True
+            with self.assertRaises(ValueError) as err_ctx:
+                window_cua.dispatch_window_action(77, {"type": "click", "x": 10, "y": 10, "button": "left", "double": False})
+            err_msg = str(err_ctx.exception)
+            self.assertIn("tier=window_owned_by_other_agent", err_msg)
+            self.assertIn("WINDOW LEASE CONFLICT", err_msg)
+            self.assertIn("owner=kdp-batch1", err_msg)
+            self.assertNotIn("--- AX TREE ---", err_msg)
+
+            legacy_click.assert_not_called()
+
+    def test_native_macos_client_stdio_framing_cli_bridge_agent_id_and_eof_recovery(self):
+        fake_bin = self.root / "fake_cua_server.py"
+        state_file = self.root / "fake_cua_starts.txt"
+        fake_bin.write_text(
+            f"""#!{sys.executable}
+import json, sys
+with open({str(state_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"serverInfo": {{"name": "cua"}}}}}}
+    elif method == "tools/call":
+        params = msg.get("params") or {{}}
+        tname = params.get("name")
+        targs = params.get("arguments") or {{}}
+        if tname == "_cli_inspect":
+            if "--cli-bridge" not in sys.argv:
+                resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": "denied"}}], "isError": True}}}}
+            else:
+                payload = {{"window_id": targs.get("window_id"), "agent_id": targs.get("agent_id"), "elements": [{{"id": "e1", "role": "AXButton", "label": "Go", "bounds": [1, 2, 30, 20]}}]}}
+                resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": json.dumps(payload)}}], "isError": False}}}}
+        elif tname == "cua_act":
+            if targs.get("actions") == [{{"type": "crash_now"}}]:
+                sys.exit(0)
+            resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": f"wid={{targs.get('window_id')}} agent={{targs.get('agent_id')}} any_failed=false"}}], "isError": False}}}}
+        else:
+            resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [], "isError": True}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+            encoding="utf-8",
+        )
+        window_cua.os.chmod(fake_bin, 0o755)
+
+        client = window_cua._NativeMacOSCuaClient(str(fake_bin))
+        try:
+            with patch.dict(window_cua.os.environ, {"CUA_AGENT_ID": "env-agent"}, clear=False):
+                insp = client.inspect_window(55)
+                self.assertIsNotNone(insp)
+                self.assertEqual(insp["agent_id"], "env-agent")
+                self.assertTrue(client.has_inspected(55))
+
+                with window_cua._scoped_agent_id("explicit-agent"):
+                    act_ok = client.act(55, [{"type": "wait_ms", "ms": 5}])
+                self.assertIn("agent=explicit-agent", act_ok["content"][0]["text"])
+                self.assertFalse(client.has_inspected(55))
+
+                # Trigger server EOF crash and verify automatic clean respawn on next call
+                crashed = client.act(55, [{"type": "crash_now"}])
+                self.assertIsNone(crashed)
+                recovered = client.inspect_window(55)
+                self.assertIsNotNone(recovered)
+                self.assertEqual(recovered["agent_id"], "env-agent")
+        finally:
+            client.close()
+
+        starts = [ln.strip() for ln in state_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(starts, ["--mcp --cli-bridge", "--mcp --cli-bridge"])
+
+    def test_kdp_fixes_role_tab_select_file_query_focus_click_kb_guard_and_drag_finally(self):
+        cache_dir = self.root / "kdp_cache"
+        cache_dir.mkdir()
+
+        # 1. resolve_element_by_query(..., role="tab") passes include_chrome=True and matches Chrome AXRadioButton tabs
+        raw_browser_elems = [
+            {"role": "AXRadioButton", "label": "Amazon KDP", "value": "", "bounds": [20, 8, 150, 28], "enabled": True, "in_web_content": False, "is_tab_chrome": True},
+            {"role": "AXRadioButton", "label": "Amazon KDP Option", "value": "", "bounds": [40, 220, 180, 24], "enabled": True, "in_web_content": True, "is_tab_chrome": False},
+            {"role": "AXButton", "label": "Save", "value": "", "bounds": [40, 300, 90, 30], "enabled": True, "in_web_content": True, "is_tab_chrome": False},
+        ]
+        seen_include_chrome = []
+
+        def fake_extract(wid, max_elements=120, query=None, include_chrome=False, cache_dir=None):
+            seen_include_chrome.append(include_chrome)
+            return window_cua._filter_and_prioritize_elements(raw_browser_elems, max_elements, query=query, include_chrome=include_chrome)
+
+        with patch.object(window_cua, "extract_window_elements", side_effect=fake_extract):
+            tab_elem = window_cua.resolve_element_by_query(42, "Amazon KDP", role="tab", wait_ms=0, cache_dir=cache_dir)
+        self.assertEqual(seen_include_chrome, [True])
+        self.assertEqual(tab_elem["label"], "Amazon KDP")
+        self.assertTrue(tab_elem.get("is_tab_chrome"))
+
+        # 2. CLI select-file accepts --query, --role, --exact, --nth, and --agent-id
+        upload_file = self.root / "manuscript.epub"
+        upload_file.write_bytes(b"PK")
+        captured_batch = []
+        import io as _io
+        with (
+            patch.object(window_cua, "attach_interactive_desktop"),
+            patch.object(window_cua, "execute_batch", side_effect=lambda wid, steps, **kw: captured_batch.append((wid, steps, kw)) or {"window_id": wid, "executed_actions": 1, "total_actions": 1, "aborted_on_user_input": False, "focus_preserved": True}),
+            patch("sys.stdout", _io.StringIO()),
+        ):
+            window_cua.main([
+                "select-file",
+                "--window-id", "42",
+                "--query", "Upload manuscript",
+                "--role", "button",
+                "--exact",
+                "--nth", "1",
+                "--agent-id", "kdp-batch2",
+                "--path", str(upload_file),
+            ])
+        self.assertEqual(len(captured_batch), 1)
+        self.assertEqual(captured_batch[0][0], 42)
+        self.assertEqual(captured_batch[0][1][0]["query"], "Upload manuscript")
+        self.assertEqual(captured_batch[0][1][0]["role"], "button")
+        self.assertTrue(captured_batch[0][1][0]["exact"])
+        self.assertEqual(captured_batch[0][1][0]["nth"], 1)
+        self.assertEqual(captured_batch[0][2]["agent_id"], "kdp-batch2")
+
+        # 3. --stop-on-unchanged does NOT halt on a focus-prep click immediately preceding paste/text/set_value
+        static_frame = Image.new("RGBA", (240, 160), (40, 40, 40, 255))
+        dispatched_types = []
+        with (
+            patch.object(window_cua, "get_foreground_window", return_value=10),
+            patch.object(window_cua, "get_cursor_pos", return_value=(10, 10)),
+            patch.object(window_cua, "_capture_window_image", return_value=static_frame),
+            patch.object(window_cua, "dispatch_window_action", side_effect=lambda wid, act, **kw: dispatched_types.append(act["type"])),
+        ):
+            res_focus = window_cua.execute_batch(
+                42,
+                [{"type": "click", "x": 50, "y": 50}, {"type": "paste", "value": "Chapter 1"}],
+                mode="background",
+                cache_dir=cache_dir,
+                stop_on_unchanged=True,
+            )
+        self.assertEqual(dispatched_types, ["click", "paste"])
+        self.assertEqual(res_focus["executed_actions"], 2)
+
+        # 4. foreground-burst aborts cleanly when physical keyboard activity is detected before paste/text
+        fg_dispatched = []
+        with (
+            patch.object(window_cua, "get_foreground_window", return_value=500),
+            patch.object(window_cua, "get_cursor_pos", return_value=(100, 100)),
+            patch.object(window_cua, "get_idle_ms", return_value=2500),
+            patch.object(window_cua, "_get_physical_keyboard_idle_ms", return_value=120),
+            patch.object(window_cua, "restore_foreground_window"),
+            patch.object(window_cua, "set_cursor_pos"),
+            patch.object(window_cua, "dispatch_window_action", side_effect=lambda wid, act, **kw: fg_dispatched.append(act["type"])),
+        ):
+            res_kb_abort = window_cua.execute_batch(
+                777,
+                [{"type": "paste", "value": "do-not-collide"}],
+                mode="foreground-burst",
+                min_idle_ms=1500,
+            )
+        self.assertTrue(res_kb_abort["aborted_on_user_input"])
+        self.assertEqual(fg_dispatched, [])
+
+        # 5. drag releases recording cursor clicked=False in finally even if dispatch raises
+        cursor_events = []
+        with (
+            patch.object(window_cua, "current_platform", return_value="macos"),
+            patch.object(window_cua, "resolve_macos_pid_for_window", return_value=555),
+            patch.object(window_cua, "_notify_recording_cursor", side_effect=lambda x, y, clicked=False: cursor_events.append((x, y, clicked))),
+            patch.object(window_cua, "_dispatch_macos_via_native_cua", side_effect=ValueError("boom")),
+        ):
+            with self.assertRaises(ValueError):
+                window_cua.dispatch_window_action(42, {"type": "drag", "from_x": 10, "from_y": 20, "to_x": 80, "to_y": 90})
+        self.assertEqual(cursor_events[0], (10, 20, True))
+        self.assertEqual(cursor_events[-1], (80, 90, False))
 
 
 if __name__ == "__main__":

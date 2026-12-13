@@ -97,15 +97,55 @@ def text_value_matches(readback: str, expected: str, appended: bool = False) -> 
         return (expected in (readback or "")) or (norm_exp in norm_rb)
     flat_rb = _collapse_line_spaces(norm_rb)
     flat_exp = _collapse_line_spaces(norm_exp)
-    if flat_rb == flat_exp:
+    return flat_rb == flat_exp
+
+
+def describe_text_mismatch(readback: str, expected: str, is_secret: bool = False) -> str:
+    rb = readback or ""
+    exp = expected or ""
+    base = f"expected_len={len(exp)} actual_len={len(rb)}"
+    if is_secret:
+        return base
+    flat_exp = _collapse_line_spaces(normalize_field_text(exp))
+    flat_rb = _collapse_line_spaces(normalize_field_text(rb))
+    min_len = min(len(flat_exp), len(flat_rb))
+    diff_at = min_len
+    for idx in range(min_len):
+        if flat_exp[idx] != flat_rb[idx]:
+            diff_at = idx
+            break
+
+    def _snip(text: str, pos: int) -> str:
+        lo = max(0, pos - 12)
+        hi = min(len(text), pos + 16)
+        return text[lo:hi].replace("\n", "\\n").replace('"', "'")
+
+    return f'{base} diff_at={diff_at} exp="{_snip(flat_exp, diff_at)}" act="{_snip(flat_rb, diff_at)}"'
+
+
+def wait_for_keyboard_idle(cua_mod: Any, min_idle_ms: int = 350, max_wait_s: float = 1.2) -> bool:
+    if not is_live_win32():
         return True
-    if len(flat_exp) >= 24:
-        min_len = max(1, int(len(flat_exp) * 0.96))
-        max_len = int(len(flat_exp) * 1.05) + 4
-        edge = min(24, len(flat_exp))
-        if min_len <= len(flat_rb) <= max_len and flat_rb.startswith(flat_exp[:edge]) and flat_rb.endswith(flat_exp[-edge:]):
+    get_idle = getattr(cua_mod, "get_idle_ms", None)
+    if not callable(get_idle):
+        return True
+    try:
+        if int(get_idle() or 0) >= min_idle_ms:
             return True
-    return False
+    except Exception:
+        return True
+    deadline = time.monotonic() + max_wait_s
+    while time.monotonic() < deadline:
+        time.sleep(0.04)
+        try:
+            if int(get_idle() or 0) >= min_idle_ms:
+                return True
+        except Exception:
+            return True
+    try:
+        return int(get_idle() or 0) >= min_idle_ms
+    except Exception:
+        return True
 
 
 def normalize_window_title_full(raw: str) -> str:
@@ -561,14 +601,19 @@ def win32_background_path(
     button: str,
     steps_per_segment: int,
     modifiers: list[str],
+    linear: bool = True,
 ) -> bool:
     if len(points_rel) < 2:
         return False
-    if len(points_rel) == 2:
+    if len(points_rel) == 2 and linear:
         return win32_background_drag(
             cua_mod, wid, points_rel[0][0], points_rel[0][1], points_rel[1][0], points_rel[1][1], button, steps_per_segment, modifiers
         )
     if not is_live_win32() or not hasattr(cua_mod, "_resolve_windows_target_point_full"):
+        if len(points_rel) == 2:
+            return win32_background_drag(
+                cua_mod, wid, points_rel[0][0], points_rel[0][1], points_rel[1][0], points_rel[1][1], button, steps_per_segment, modifiers
+            )
         payload: dict[str, Any] = {
             "type": "stroke",
             "points": [[int(x), int(y)] for x, y in points_rel],
@@ -591,7 +636,7 @@ def win32_background_path(
     else:
         down, up, btn_mask = WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON
     off_x, off_y = cx0 - fx, cy0 - fy
-    samples = build_stroke_samples([(int(x), int(y)) for x, y in points_rel], steps_per_segment=steps_per_segment)
+    samples = build_stroke_samples([(int(x), int(y)) for x, y in points_rel], steps_per_segment=steps_per_segment, linear=linear)
 
     def _post() -> None:
         lp0 = cua_mod.pack_lparam(cx0, cy0)
@@ -672,14 +717,27 @@ def _extract_window_id(res: Any) -> int | None:
     return None
 
 
-def open_url_background(cua_mod: Any, url: str | None = None, app_hint: str | None = None) -> int | None:
+def validate_open_url(url: str | None) -> str:
     clean = (url or "").strip() or "about:blank"
-    if any(ch in clean for ch in ("\r", "\n", "\x00")):
-        raise ValueError("open_url must not contain control characters")
-    if not re.match(r"^(https?://|file://|about:blank)", clean):
-        raise ValueError("open_url must start with http://, https://, file://, or about:blank")
+    if clean.startswith("-") or any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise ValueError("open_url must not start with '-' or contain control characters")
+    if not re.match(r"^(https?://|about:blank$)", clean, re.IGNORECASE):
+        raise ValueError("open_url must start with http://, https://, or equal about:blank")
+    return "about:blank" if clean.lower() == "about:blank" else clean
+
+
+def validate_open_app(app_hint: str | None) -> str:
+    clean = (app_hint or "").strip()
+    if not clean or clean.startswith("-") or any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise ValueError("open_app must be a non-empty app name or path without leading '-' or control characters")
+    return clean
+
+
+def open_url_background(cua_mod: Any, url: str | None = None, app_hint: str | None = None) -> int | None:
+    clean = validate_open_url(url)
+    validated_app = validate_open_app(app_hint) if (app_hint is not None and str(app_hint).strip()) else None
     if hasattr(cua_mod, "open_browser_window"):
-        browser = (app_hint or "").strip() or resolve_windows_default_browser(cua_mod)
+        browser = validated_app or resolve_windows_default_browser(cua_mod)
         try:
             res = cua_mod.open_browser_window(browser, url=clean, isolated=False)
             return _extract_window_id(res)
@@ -689,5 +747,5 @@ def open_url_background(cua_mod: Any, url: str | None = None, app_hint: str | No
                 return _extract_window_id(res)
             raise
     if sys.platform == "darwin":
-        subprocess.run(["/usr/bin/open", "-g", clean], capture_output=True, timeout=10, check=False)
+        subprocess.run(["/usr/bin/open", "-g", "--", clean], capture_output=True, timeout=10, check=False)
     return None

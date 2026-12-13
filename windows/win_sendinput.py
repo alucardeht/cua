@@ -149,17 +149,20 @@ def build_stroke_samples(
     points: list[tuple[int, int]],
     steps_per_segment: int = 10,
     max_total_steps: int = 240,
+    linear: bool = True,
 ) -> list[tuple[int, int]]:
     if len(points) < 2:
         return []
     seg_count = len(points) - 1
     per_seg = max(1, min(40, min(int(steps_per_segment), max(1, int(max_total_steps) // seg_count))))
+    use_ease = (not linear) and seg_count == 1
     out: list[tuple[int, int]] = []
     for seg_idx in range(seg_count):
         ax, ay = points[seg_idx]
         bx, by = points[seg_idx + 1]
         for s in range(1, per_seg + 1):
-            frac = float(s) / float(per_seg)
+            t = float(s) / float(per_seg)
+            frac = (t * t * t * (t * (t * 6.0 - 15.0) + 10.0)) if use_ease else t
             out.append((int(round(ax + (bx - ax) * frac)), int(round(ay + (by - ay) * frac))))
     return out
 
@@ -194,10 +197,11 @@ def sendinput_path(
     button: str = "left",
     steps_per_segment: int = 6,
     modifiers: list[str] | None = None,
+    linear: bool = True,
 ) -> bool:
     if len(points_abs) < 2 or not is_live_win32():
         return False
-    samples = build_stroke_samples(points_abs, steps_per_segment=steps_per_segment)
+    samples = build_stroke_samples(points_abs, steps_per_segment=steps_per_segment, linear=linear)
     if not samples:
         return False
     mod_vks = [MOD_VK[m] for m in (modifiers or []) if m in MOD_VK]

@@ -20,7 +20,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from win_batch import execute_batch  # noqa: E402
-from win_cache import ElementCache, ROLE_ALIASES, format_ax_diff, format_ax_lines, simplify_role  # noqa: E402
+from win_cache import ElementCache, ROLE_ALIASES, extract_url_candidate, format_ax_diff, format_ax_lines, simplify_role  # noqa: E402
 from win_capture import (  # noqa: E402
     capture_jpeg_and_digest,
     capture_prepared_pil,
@@ -28,9 +28,18 @@ from win_capture import (  # noqa: E402
     compute_coord_space,
     encode_pil_to_jpeg,
     image_visual_digest,
+    save_image_atomic,
+    validate_safe_image_output_path,
 )
 from win_coord import ConcurrencyCoordinator  # noqa: E402
-from win_input import FocusStealPreventer, cascade_window_if_overlapping, open_url_background, titles_match_for_tab_guard  # noqa: E402
+from win_input import (  # noqa: E402
+    FocusStealPreventer,
+    cascade_window_if_overlapping,
+    open_url_background,
+    titles_match_for_tab_guard,
+    validate_open_app,
+    validate_open_url,
+)
 from win_overlay import WinVirtualCursorOverlay  # noqa: E402
 from win_sendinput import is_live_win32  # noqa: E402
 from win_uia import PersistentUIAWorker, UIAEnablementCache  # noqa: E402
@@ -39,113 +48,18 @@ from win_uia import PersistentUIAWorker, UIAEnablementCache  # noqa: E402
 SERVER_NAME = "cua"
 SERVER_VERSION = "1.0.0"
 
-MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
-    {
-        "name": "cua_windows",
-        "description": "List visible desktop windows (window_id, pid, app, title, rect, focus, owner) or open an app/URL without stealing focus.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "open_app": {"type": "string", "description": "Optional app name or executable path to launch without stealing focus"},
-                "open_url": {"type": "string", "description": "Optional URL to open in default browser without stealing focus"},
-                "new_window": {
-                    "type": "boolean",
-                    "description": "Optional; when true with open_app or open_url, opens a dedicated browser window sharing the active logged-in profile without stealing focus, auto-cascades away from sibling leased windows, and reports new_window_id",
-                },
-                "agent_id": {
-                    "type": "string",
-                    "description": "Optional stable caller identifier for multi-agent window lease ownership",
-                },
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "cua_observe",
-        "description": "Single-turn capture: screenshot AND cached UI element list (id e1..eN, hoisted tabs, selected/disabled flags) of window_id in unified coord_space pixels without stealing focus; supports optional crop and save_path.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "window_id": {"type": "integer"},
-                "image": {"type": "boolean", "description": "Default true; set false for instant text-only element refresh"},
-                "ax": {"type": "boolean", "description": "Default true"},
-                "max_edge": {"type": "integer", "description": "Longest edge cap in px (default 1280)"},
-                "save_path": {"type": "string", "description": "Optional .png or .jpg path to write captured frame directly without shell scripts"},
-                "crop": {"type": "array", "items": {"type": "integer"}, "description": "Optional [x, y, w, h] crop rectangle in coord_space pixels"},
-                "agent_id": {"type": "string", "description": "Optional stable caller identifier to claim/refresh this window lease"},
-            },
-            "required": ["window_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "cua_act",
-        "description": "Execute a batched sequence of background-first actions in unified coord_space (Tier 1 verified UIA -> Tier 3 Win32 HWND/PostMessageW with focus-steal guard -> Tier 4 HID-idle-gated assist) and return post-action elements + conditional screenshot in one turn. Call cua_observe first before acting; pass agent_id when multiple agents share one browser across dedicated windows.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "window_id": {"type": "integer"},
-                "actions": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "description": 'e.g. {"type":"click","id":"e4"} (optional modifiers, foreground) or {"type":"hover","id":"e4"} or {"type":"select","id":"e5","option":"Programming"} (also accepts query/role or x,y) or {"type":"select_file","path":"C:\\\\path\\\\file.png","id":"e6"} (optional trigger id/query/x,y; drives native file dialog) or {"type":"type","id":"e2","value":"hi","submit":true} (already focuses and replaces field — pass append:true, clear:false, or shift_enter_newlines:true for chats) or {"type":"key","value":"ctrl+l","hold_ms":0} (optional foreground) or {"type":"scroll","delta":-5,"dx":0} or {"type":"drag","from_x":100,"from_y":200,"to_x":300,"to_y":200} or {"type":"stroke","points":[[100,100],[180,140],[220,220]],"closed":false} (continuous multi-point path without lifting button; also works on drag.points) or {"type":"wait_text","query":"Confirm","ms":2500} or {"type":"wait_gone","query":"Confirm","ms":2500} or {"type":"wait_change","ms":2500} or {"type":"wait_ms","ms":500} or {"type":"capture","crop":[100,100,640,360],"label":"Step 1"}',
-                    },
-                },
-                "observe_after": {"type": "boolean", "description": "Default true"},
-                "ax_mode": {
-                    "type": "string",
-                    "enum": ["auto", "diff", "full"],
-                    "description": "Default auto (compact AX diff when title stays the same and changes are localized, full AX otherwise)",
-                },
-                "image": {
-                    "type": "string",
-                    "enum": ["auto", "always", "never"],
-                    "description": "Default auto (inline JPEG only on canvas/visual apps or step failure)",
-                },
-                "allow_activate": {
-                    "type": "boolean",
-                    "description": "Default true; permit HID-idle-gated cursor/focus fallback if background tiers show no visual change",
-                },
-                "stop_on_error": {
-                    "type": "boolean",
-                    "description": "Default true; halt remaining batch steps immediately after any failed step",
-                },
-                "settle_ms": {"type": "integer", "description": "Optional post-batch settle delay in ms (default 90, 0 after wait steps)"},
-                "max_edge": {"type": "integer", "description": "Default 1280"},
-                "collage_path": {
-                    "type": "string",
-                    "description": "Optional .png or .jpg path to stitch all capture actions in this batch into a single <=1536px labeled grid collage natively",
-                },
-                "agent_id": {
-                    "type": "string",
-                    "description": "Optional stable caller identifier; verifies/refreshes cooperative window lease before mutating",
-                },
-            },
-            "required": ["window_id", "actions"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "cua_close_stream",
-        "description": "Release cached element handles, persistent UIA worker state, and window lease cleanly for one window_id, one agent_id, or unprotected windows.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "window_id": {"type": "integer"},
-                "agent_id": {
-                    "type": "string",
-                    "description": "Optional caller identifier; when window_id is omitted, closes only windows leased by this agent_id",
-                },
-                "force": {
-                    "type": "boolean",
-                    "description": "Default false; set true to force-close all windows including active leases",
-                },
-            },
-            "additionalProperties": False,
-        },
-    },
-]
+
+def _load_mcp_tools_schema() -> list[dict[str, Any]]:
+    schema_path = Path(__file__).resolve().parent.parent / "schema.json"
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Canonical CUA MCP schema missing: {schema_path}")
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"Invalid CUA MCP schema in {schema_path}")
+    return data
+
+
+MCP_TOOLS_SCHEMA: list[dict[str, Any]] = _load_mcp_tools_schema()
 
 
 def resolve_window_cua_path() -> Path:
@@ -166,15 +80,43 @@ def resolve_window_cua_path() -> Path:
     raise FileNotFoundError("Could not locate skills/computer-use/scripts/window_cua.py")
 
 
+REQUIRED_WIN32_ENGINE_SYMBOLS: tuple[str, ...] = (
+    "list_windows",
+    "_capture_window_image",
+    "_extract_elements_safe",
+    "dispatch_window_action",
+    "select_file_in_dialog",
+    "open_browser_window",
+    "launch_app",
+    "pack_lparam",
+    "_resolve_windows_target_point_full",
+    "_send_windows_key_chord",
+    "_windows_cursor_micro_hop",
+    "enable_windows_dpi_awareness",
+    "attach_interactive_desktop",
+    "current_desktop_name",
+)
+
+
+def validate_win32_engine_contract(module: Any) -> Any:
+    missing = [name for name in REQUIRED_WIN32_ENGINE_SYMBOLS if not hasattr(module, name)]
+    if missing:
+        raise ImportError(f"Loaded window_cua engine is missing required Win32 contract symbols: {', '.join(missing)}")
+    return module
+
+
 def load_window_cua(script_path: Path | None = None):
     target = Path(script_path) if script_path is not None else resolve_window_cua_path()
+    scripts_dir = str(target.resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     spec = importlib.util.spec_from_file_location("cua_window_engine", str(target))
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load module spec from {target}")
     module = importlib.util.module_from_spec(spec)
     sys.modules["cua_window_engine"] = module
     spec.loader.exec_module(module)
-    return module
+    return validate_win32_engine_contract(module)
 
 
 class CuaWindowsServer:
@@ -236,7 +178,7 @@ class CuaWindowsServer:
                     raw = self.uia.extract(wid, bounds)
                 uia_ok = bool(raw)
         if not raw and not uia_ok:
-            raw = self.cua._extract_elements_safe(wid, max_elements=150, include_chrome=True) or []
+            raw = self.cua._extract_elements_safe(wid, max_elements=180, include_chrome=True) or []
         entries = self.cache.set_entries(wid, raw, all_tabs=all_tabs if all_tabs else None, preserve_ids=preserve_ids)
         has_tabs = any(item.get("is_tab") for item in entries)
         if has_doc or (len(entries) > 4 and not has_tabs):
@@ -254,13 +196,25 @@ class CuaWindowsServer:
             spawned_wid: int | None = None
             has_app = isinstance(open_app, str) and bool(open_app.strip())
             has_url = isinstance(open_url, str) and bool(open_url.strip())
-            if new_window and (has_app or has_url):
+            clean_app: str | None = None
+            clean_url: str | None = None
+            if has_app:
+                try:
+                    clean_app = validate_open_app(open_app)
+                except ValueError as exc:
+                    return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+            if has_url:
+                try:
+                    clean_url = validate_open_url(open_url)
+                except ValueError as exc:
+                    return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+            if new_window and (clean_app or clean_url):
                 hid_lock = self.coord.acquire_hid_lock(timeout_s=15.0)
                 pid_lock = None
                 try:
                     if hid_lock is not None:
                         pre_wins = self.cua.list_windows()
-                        app_low = open_app.strip().lower() if has_app else ""
+                        app_low = clean_app.lower() if clean_app else ""
                         target_pid = 0
                         for pw in pre_wins:
                             pa = str(pw.get("app") or "").strip().lower()
@@ -275,8 +229,8 @@ class CuaWindowsServer:
                         if target_pid <= 0 or pid_lock is not None:
                             spawned_wid = open_url_background(
                                 self.cua,
-                                url=open_url.strip() if has_url else "about:blank",
-                                app_hint=open_app.strip() if has_app else None,
+                                url=clean_url or "about:blank",
+                                app_hint=clean_app,
                             )
                             if spawned_wid:
                                 post_wins = self.cua.list_windows()
@@ -293,10 +247,10 @@ class CuaWindowsServer:
                         pid_lock.unlock()
                     if hid_lock is not None:
                         hid_lock.unlock()
-            elif has_app:
-                self.cua.launch_app(open_app.strip(), preserve_focus=True)
-            elif has_url:
-                spawned_wid = open_url_background(self.cua, url=open_url.strip())
+            elif clean_app:
+                self.cua.launch_app(clean_app, preserve_focus=True)
+            elif clean_url:
+                spawned_wid = open_url_background(self.cua, url=clean_url)
             windows = self.cua.list_windows()
             lease_owners = self.coord.all_lease_owners()
             lines = []
@@ -324,15 +278,23 @@ class CuaWindowsServer:
             self.coord.claim_or_refresh_lease(wid, int(win_info.get("pid") or 0), agent_id, require_ownership=False)
             want_ax = bool(args.get("ax", True))
             want_img = bool(args.get("image", True))
-            max_edge = max(384, min(1920, int(args.get("max_edge") or 1280)))
+            tabs_mode = str(args.get("tabs") or "compact").strip().lower()
+            filter_query = str(args.get("query") or "").strip()
             save_path = args.get("save_path")
+            clean_save = save_path.strip() if isinstance(save_path, str) and save_path.strip() else None
+            if clean_save is not None:
+                try:
+                    validate_safe_image_output_path(clean_save)
+                except ValueError as exc:
+                    return {"content": [{"type": "text", "text": f"Invalid or unsafe save_path: {exc}"}], "isError": True}
+            need_capture = want_img or bool(clean_save)
+            max_edge_cap = 1920 if need_capture else 4096
+            max_edge = max(384, min(max_edge_cap, int(args.get("max_edge") or 1280)))
             crop = args.get("crop")
             crop_rect = [int(v) for v in crop] if isinstance(crop, list) and len(crop) == 4 else None
 
             bx, by, bw, bh = win_info.get("bounds") or [0, 0, 1280, 720]
             coord_space = compute_coord_space([bx, by, bw, bh], max_edge)
-            need_capture = want_img or (isinstance(save_path, str) and save_path.strip())
-            clean_save = save_path.strip() if isinstance(save_path, str) and save_path.strip() else None
             cap_result: list[Any] = [None, None]
             cap_thread: threading.Thread | None = None
             if need_capture and want_ax:
@@ -380,14 +342,40 @@ class CuaWindowsServer:
             self.cache.set_last_title(wid, full_obs_title)
             ms = (time.perf_counter() - t0) * 1000.0
             crash_tag = " renderer_crashed_or_blank=true" if obs_flat_frame else ""
-            header = f'wid={wid} app="{str(win_info.get("app") or "")}" title="{title_obs}" size={bw}x{bh} coord_space={coord_space[0]}x{coord_space[1]} ax_count={len(entries)} {img_info}{crash_tag} latency_ms={ms:.1f}'
+            active_url = extract_url_candidate(entries) if want_ax else None
+            url_tag = f' url="{active_url}"' if active_url else ""
+            display_entries = entries
+            tabs_tag = ""
+            if want_ax and tabs_mode != "all":
+                tab_items = [e for e in entries if e.get("is_tab")]
+                if len(tab_items) > 6:
+                    keep_tab = next((t for t in tab_items if t.get("selected")), tab_items[0])
+                    display_entries = [keep_tab] + [e for e in entries if not e.get("is_tab")]
+                    total_tabs = max(len(tab_items), len(self.cache.get_all_tabs(wid)))
+                    tabs_tag = f' tabs={total_tabs}(showing 1; pass tabs="all" to list)'
+            if want_ax and filter_query:
+                q_low = filter_query.lower()
+                display_entries = [
+                    e
+                    for e in display_entries
+                    if q_low in str(e.get("label") or "").lower() or q_low in str(e.get("value") or "").lower()
+                ]
+            header = f'wid={wid} app="{str(win_info.get("app") or "")}" title="{title_obs}"{url_tag} size={bw}x{bh} coord_space={coord_space[0]}x{coord_space[1]} ax_count={len(entries)}{tabs_tag} {img_info}{crash_tag} latency_ms={ms:.1f}'
             crash_hint = (
                 "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame "
                 "(likely browser renderer crash or unloaded tab). Avoid repeating the same failing sequence more than twice; reload once or switch browsers."
                 if obs_flat_frame
                 else ""
             )
-            body = (header + crash_hint + "\n" + format_ax_lines(entries, win_size=(bw, bh), coord_space=coord_space)) if want_ax else header
+            if want_ax:
+                ax_lines = (
+                    format_ax_lines(display_entries, win_size=(bw, bh), coord_space=coord_space)
+                    if (display_entries or not filter_query)
+                    else f'(no in-view matches for "{filter_query}")'
+                )
+                body = header + crash_hint + "\n" + ax_lines
+            else:
+                body = header
             content.insert(0, {"type": "text", "text": body})
             return {"content": content, "isError": False}
 
@@ -409,8 +397,14 @@ class CuaWindowsServer:
             ax_mode = str(args.get("ax_mode") or "auto").lower()
             last_action = actions[-1] if isinstance(actions[-1], dict) else {}
             last_kind = str(last_action.get("type") or "").strip().lower()
-            max_edge = max(384, min(1920, int(args.get("max_edge") or 1280)))
+            max_edge_cap = 4096 if image_policy == "never" else 1920
+            max_edge = max(384, min(max_edge_cap, int(args.get("max_edge") or 1280)))
             collage_path = args.get("collage_path")
+            if isinstance(collage_path, str) and collage_path.strip():
+                try:
+                    validate_safe_image_output_path(collage_path.strip())
+                except ValueError as exc:
+                    return {"content": [{"type": "text", "text": f"Invalid or unsafe collage_path: {exc}"}], "isError": True}
 
             prev_entries = self.cache.get_entries(wid)
             prev_title = self.cache.get_last_title(wid)
@@ -572,13 +566,14 @@ class CuaWindowsServer:
             collage_info = ""
             if isinstance(collage_path, str) and collage_path.strip() and captures:
                 col_img = compose_collage_image(captures, max_width=1536)
-                dest = Path(collage_path.strip()).expanduser().resolve()
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if dest.suffix.lower() == ".png":
-                    col_img.save(dest, format="PNG")
-                else:
-                    col_img.save(dest, format="JPEG", quality=85, optimize=True)
-                collage_info = f" collage_saved={dest} collage_size={col_img.width}x{col_img.height} tiles={len(captures)}"
+                try:
+                    validate_safe_image_output_path(collage_path.strip())
+                    dest = save_image_atomic(col_img, collage_path.strip(), quality=85)
+                    collage_info = f" collage_saved={dest} collage_size={col_img.width}x{col_img.height} tiles={len(captures)}"
+                except ValueError:
+                    collage_info = " collage_error=invalid_or_unsafe_path"
+                except OSError:
+                    collage_info = " collage_error=compose_failed"
             elif captures:
                 collage_info = f" captures={len(captures)}"
 
@@ -594,7 +589,8 @@ class CuaWindowsServer:
 
             logs_text = "\n".join(_fmt_log(item) for item in logs)
             act_crash_tag = " renderer_crashed_or_blank=true" if act_flat_frame else ""
-            text_out = f'wid={wid} title="{title_after}" coord_space={coord_space[0]}x{coord_space[1]} executed={len(logs)} any_failed={any_failed} {img_info}{visual_changed_tag}{act_crash_tag}{collage_info} latency_ms={ms:.1f}\n{logs_text}'
+            any_failed_str = "true" if any_failed else "false"
+            text_out = f'wid={wid} title="{title_after}" coord_space={coord_space[0]}x{coord_space[1]} executed={len(logs)} any_failed={any_failed_str} {img_info}{visual_changed_tag}{act_crash_tag}{collage_info} latency_ms={ms:.1f}\n{logs_text}'
             if act_flat_frame:
                 text_out += (
                     "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame "
