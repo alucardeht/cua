@@ -123,6 +123,9 @@ python3 -W error -m unittest discover -s tests -p "test_*.py" -v
 
 # Opt-in isolated Chrome live regression suite on macOS (never touches your personal browser)
 CUA_LIVE_BROWSER_TESTS=1 python3 -W error -m unittest tests/test_cua_macos_live_browser.py -v
+
+# Opt-in isolated Chrome/Edge live regression suite on Windows PowerShell (never touches your personal browser)
+# $env:CUA_LIVE_BROWSER_TESTS='1'; python -W error -m unittest tests/test_cua_windows_live_browser.py -v
 ```
 
 Tests requiring a different OS desktop skip automatically when run on the opposite platform.
@@ -187,8 +190,9 @@ Use the MCP server for interactive observe/act loops. On macOS, `window_cua.py` 
 │   └── templates/                      # Sample scout/record JSON action files
 └── tests/
     ├── test_cua_macos.py               # Compiled unit tests, schema parity, security gates, and live macOS MCP integration tests
-    ├── test_cua_macos_live_browser.py  # Opt-in isolated Chrome live regression suite (CUA_LIVE_BROWSER_TESTS=1)
+    ├── test_cua_macos_live_browser.py  # Opt-in isolated Chrome live regression suite on macOS (CUA_LIVE_BROWSER_TESTS=1)
     ├── test_cua_windows.py             # Windows unit + live desktop MCP integration tests
+    ├── test_cua_windows_live_browser.py # Opt-in isolated Chrome/Edge live regression suite on Windows (CUA_LIVE_BROWSER_TESTS=1)
     └── test_window_cua.py              # Cross-platform CLI unit tests
 ```
 

@@ -33,7 +33,9 @@ from win_input import (
     win32_background_path,
     win32_background_scroll,
     win32_background_type,
+    win32_background_type_detailed,
 )
+_ORIG_WIN32_BG_TYPE = win32_background_type
 from win_sendinput import (
     is_live_win32,
     is_user_hid_active,
@@ -217,6 +219,10 @@ def _is_toggle_or_tab(matched: dict[str, Any] | None) -> bool:
     return bool(matched.get("is_tab")) or matched.get("norm_role") in {"tab", "checkbox", "radio"}
 
 
+def _uia_eid(matched: dict[str, Any]) -> str:
+    return str(matched.get("uia_id") or matched["id"])
+
+
 def _uia_act_compat(
     uia: Any,
     wid: int,
@@ -229,7 +235,7 @@ def _uia_act_compat(
     if hasattr(uia, "act_detailed"):
         return uia.act_detailed(
             wid,
-            eid=matched["id"],
+            eid=_uia_eid(matched),
             runtime_id=matched.get("runtime_id"),
             kind=kind,
             value=value,
@@ -239,7 +245,7 @@ def _uia_act_compat(
         )
     ok, tier = uia.act(
         wid,
-        eid=matched["id"],
+        eid=_uia_eid(matched),
         runtime_id=matched.get("runtime_id"),
         kind=kind,
         value=value,
@@ -261,7 +267,7 @@ def _verify_toggle_or_tab(
     while True:
         if hasattr(server.uia, "act_detailed") and server.uia.is_supported():
             st = server.uia.act_detailed(
-                wid, eid=matched["id"], runtime_id=matched.get("runtime_id"), kind="read_state", root_origin=root_origin
+                wid, eid=_uia_eid(matched), runtime_id=matched.get("runtime_id"), kind="read_state", root_origin=root_origin
             )
             if st.get("ok") and bool(st.get("selected")) != before_sel:
                 return True
@@ -594,7 +600,7 @@ class _WinBatchSession:
         if m is None or not is_live_win32() or not hasattr(self.server.uia, "act_detailed") or not self.server.uia.is_supported():
             return (cur_rx, cur_ry)
         st = self.server.uia.act_detailed(
-            self.wid, eid=m["id"], runtime_id=m.get("runtime_id"), kind="read_state", root_origin=self.root_origin
+            self.wid, eid=_uia_eid(m), runtime_id=m.get("runtime_id"), kind="read_state", root_origin=self.root_origin
         )
         if st.get("ok"):
             return _update_center_from_bounds(st.get("bounds"), cur_rx, cur_ry)
@@ -899,7 +905,7 @@ class _WinBatchSession:
             )
         if matched is not None:
             if self.server.uia.is_supported():
-                _uia_act_compat(
+                u_st = _uia_act_compat(
                     self.server.uia,
                     self.wid,
                     matched,
@@ -907,12 +913,79 @@ class _WinBatchSession:
                     action="AXScrollToVisible",
                     root_origin=self.root_origin,
                 )
-            cx_out = int(round(matched["center"][0] / self.inv_sx)) if self.inv_sx > 0 else matched["center"][0]
-            cy_out = int(round(matched["center"][1] / self.inv_sy)) if self.inv_sy > 0 else matched["center"][1]
+                rx_now, ry_now = _update_center_from_bounds(u_st.get("bounds"), matched["center"][0], matched["center"][1])
+            else:
+                rx_now, ry_now = matched["center"]
+            cx_out = int(round((rx_now or 0) / self.inv_sx)) if self.inv_sx > 0 else (rx_now or 0)
+            cy_out = int(round((ry_now or 0) / self.inv_sy)) if self.inv_sy > 0 else (ry_now or 0)
             return self.record(
                 {"type": "scroll_to", "ok": True, "tier": "tier1_uia_scroll_to", "detail": f'{matched["id"]} @{cx_out},{cy_out}'},
                 step_idx,
             )
+        if target_q and self.server.uia.is_supported() and hasattr(self.server.uia, "scroll_to"):
+            u_off = self.server.uia.scroll_to(
+                self.wid,
+                self.bounds,
+                target_q,
+                role=str(role) if role is not None else None,
+                nth=nth,
+            )
+            u_tier = str(u_off.get("tier") or "")
+            if u_off.get("ok"):
+                self.server._walk_and_cache(self.win_info, preserve_ids=True)
+                self.cache_dirty = False
+                self.ax_fresh = True
+                refreshed = self.server.cache.lookup(
+                    self.wid,
+                    eid=str(eid) if eid is not None else None,
+                    query=target_q,
+                    role=str(role) if role is not None else None,
+                    nth=nth,
+                )
+                rx_now, ry_now = _update_center_from_bounds(
+                    u_off.get("bounds"),
+                    refreshed["center"][0] if refreshed else 0,
+                    refreshed["center"][1] if refreshed else 0,
+                )
+                if refreshed is not None:
+                    rx_now, ry_now = refreshed["center"]
+                cx_out = int(round((rx_now or 0) / self.inv_sx)) if self.inv_sx > 0 else (rx_now or 0)
+                cy_out = int(round((ry_now or 0) / self.inv_sy)) if self.inv_sy > 0 else (ry_now or 0)
+                id_prefix = f'{refreshed["id"]} ' if refreshed is not None else "now "
+                return self.record(
+                    {"type": "scroll_to", "ok": True, "tier": u_tier or "tier1_uia_scroll_to", "detail": f"{id_prefix}@{cx_out},{cy_out}"},
+                    step_idx,
+                )
+            off_dir = str(u_off.get("direction") or "")
+            if u_tier == "scroll_to_no_move" and off_dir in {"below", "above"}:
+                step_dy = -8 if off_dir == "below" else 8
+                for _ in range(4):
+                    try:
+                        win32_background_scroll(self.server.cua, self.wid, self.win_w // 2, self.win_h // 2, step_dy, 0)
+                    except Exception:
+                        break
+                    time.sleep(0.085)
+                    self.server._walk_and_cache(self.win_info, preserve_ids=True)
+                    found_now = self.server.cache.lookup(
+                        self.wid,
+                        eid=str(eid) if eid is not None else None,
+                        query=target_q,
+                        role=str(role) if role is not None else None,
+                        nth=nth,
+                    )
+                    if found_now is not None:
+                        self.cache_dirty = False
+                        self.ax_fresh = True
+                        cx_out = int(round(found_now["center"][0] / self.inv_sx)) if self.inv_sx > 0 else found_now["center"][0]
+                        cy_out = int(round(found_now["center"][1] / self.inv_sy)) if self.inv_sy > 0 else found_now["center"][1]
+                        return self.record(
+                            {"type": "scroll_to", "ok": True, "tier": "tier3_bg_scroll_to", "detail": f'{found_now["id"]} @{cx_out},{cy_out}'},
+                            step_idx,
+                        )
+                return self.record(
+                    {"type": "scroll_to", "ok": False, "tier": "scroll_to_no_move", "detail": f"still {off_dir}"},
+                    step_idx,
+                )
         miss_log: dict[str, Any] = {"type": "scroll_to", "ok": False, "tier": "target_not_found"}
         if target_q and hasattr(self.server.cache, "closest_matches"):
             near = self.server.cache.closest_matches(
@@ -960,7 +1033,7 @@ class _WinBatchSession:
                     trig_ok = False
                     if matched is not None and self.server.uia.is_supported():
                         trig_ok, _ = self.server.uia.act(
-                            self.wid, eid=matched["id"], runtime_id=matched.get("runtime_id"), kind="click"
+                            self.wid, eid=_uia_eid(matched), runtime_id=matched.get("runtime_id"), kind="click"
                         )
                     if not trig_ok and rx is not None and ry is not None:
                         try:
@@ -1219,7 +1292,7 @@ class _WinBatchSession:
                 live_before_sel = bool(matched.get("selected")) if matched is not None else False
                 if is_toggle_or_tab and matched is not None and is_live_win32() and hasattr(self.server.uia, "act_detailed") and self.server.uia.is_supported():
                     pre_st = self.server.uia.act_detailed(
-                        self.wid, eid=matched["id"], runtime_id=matched.get("runtime_id"), kind="read_state", root_origin=self.root_origin
+                        self.wid, eid=_uia_eid(matched), runtime_id=matched.get("runtime_id"), kind="read_state", root_origin=self.root_origin
                     )
                     if pre_st.get("ok"):
                         live_before_sel = bool(pre_st.get("selected"))
@@ -1316,7 +1389,7 @@ class _WinBatchSession:
         for _ in range(max_polls):
             st = self.server.uia.act_detailed(
                 self.wid,
-                eid=matched["id"],
+                eid=_uia_eid(matched),
                 runtime_id=matched.get("runtime_id"),
                 kind="read_state",
                 root_origin=self.root_origin,
@@ -1362,6 +1435,7 @@ class _WinBatchSession:
             self.notify_overlay(rx, ry, click=True)
             used_fg = True
             hold_after = should_hold_foreground_after_step(self.actions, step_idx, self.allow_activate)
+            fg_readback_box: list[Any] = [None, "", False]
 
             def _fg_type() -> bool:
                 if rx is not None and ry is not None:
@@ -1373,23 +1447,35 @@ class _WinBatchSession:
                     sendinput_key_chord(self.server.cua, "backspace")
                     time.sleep(0.025)
                 typed = sendinput_unicode_text(text_val, shift_enter_newlines=shift_enter_newlines)
-                if typed and submit:
+                if not typed:
+                    return False
+                if can_verify_uia and matched is not None:
+                    fg_ver, fg_rb, fg_secret = self._poll_uia_readback(
+                        matched, text_val, should_append, 6 if len(text_val) > 200 else 4
+                    )
+                    fg_readback_box[0] = fg_ver
+                    fg_readback_box[1] = fg_rb
+                    fg_readback_box[2] = fg_secret
+                    if not fg_ver and not (submit and fg_secret):
+                        return False
+                if submit:
                     time.sleep(0.05)
                     sendinput_key_chord(self.server.cua, "return")
-                return typed
+                return True
 
             ok, aborted, locked_out = self.run_in_batch_fg(hold_after, _fg_type)
-            tier = "hid_lock_timeout" if locked_out else ("aborted_user_active" if aborted else "tier4_foreground_type")
-            if ok and not submit and can_verify_uia and matched is not None:
-                fg_ver, fg_rb, fg_secret = self._poll_uia_readback(
-                    matched, text_val, should_append, 6 if len(text_val) > 200 else 4
-                )
-                if fg_ver:
-                    tier = "tier4_foreground_type_verified"
-                else:
-                    ok = False
-                    tier = "tier4_type_mismatch"
-                    step_detail = describe_text_mismatch(fg_rb, text_val, is_secret=fg_secret)
+            if locked_out:
+                tier = "hid_lock_timeout"
+            elif aborted:
+                tier = "aborted_user_active"
+            elif fg_readback_box[0] is True:
+                tier = "tier4_foreground_type_verified"
+            elif fg_readback_box[0] is False:
+                ok = False
+                tier = "tier4_type_mismatch"
+                step_detail = describe_text_mismatch(fg_readback_box[1], text_val, is_secret=bool(fg_readback_box[2]))
+            else:
+                tier = "tier4_foreground_type"
 
         allow_direct_uia_set = (
             not ok
@@ -1440,7 +1526,7 @@ class _WinBatchSession:
                         pass
                     time.sleep(0.035)
                     st_pre = self.server.uia.act_detailed(
-                        self.wid, eid=matched["id"], runtime_id=matched.get("runtime_id"), kind="read_state", root_origin=self.root_origin
+                        self.wid, eid=_uia_eid(matched), runtime_id=matched.get("runtime_id"), kind="read_state", root_origin=self.root_origin
                     )
                     if st_pre.get("ok"):
                         before_val = str(st_pre.get("value") or before_val)
@@ -1452,22 +1538,81 @@ class _WinBatchSession:
 
                 if not focus_blocked_clear:
                     defer_submit = bool(submit and can_verify_uia)
-                    try:
-                        win32_background_type(
-                            self.server.cua,
-                            self.wid,
-                            rx,
-                            ry,
-                            text_val,
-                            clear=should_clear,
-                            submit=(submit and not defer_submit),
-                            shift_enter_newlines=shift_enter_newlines,
-                            click_focus=(not already_clicked_focus),
+                    user_typed_during = False
+
+                    def _dispatch_bg_type(
+                        *,
+                        tx: int | None,
+                        ty: int | None,
+                        do_clear: bool,
+                        do_submit: bool,
+                        chunk_sz: int = 16,
+                        inter_s: float = 0.004,
+                        do_click_focus: bool = True,
+                        abort_on_typing: bool = True,
+                    ) -> tuple[bool, bool]:
+                        if win32_background_type is _ORIG_WIN32_BG_TYPE:
+                            return win32_background_type_detailed(
+                                self.server.cua,
+                                self.wid,
+                                tx,
+                                ty,
+                                text_val,
+                                clear=do_clear,
+                                submit=do_submit,
+                                chunk_size=chunk_sz,
+                                inter_chunk_s=inter_s,
+                                shift_enter_newlines=shift_enter_newlines,
+                                click_focus=do_click_focus,
+                                abort_on_user_typing=abort_on_typing,
+                            )
+                        res_bool = bool(
+                            win32_background_type(
+                                self.server.cua,
+                                self.wid,
+                                tx,
+                                ty,
+                                text_val,
+                                clear=do_clear,
+                                submit=do_submit,
+                                chunk_size=chunk_sz,
+                                inter_chunk_s=inter_s,
+                                shift_enter_newlines=shift_enter_newlines,
+                                click_focus=do_click_focus,
+                            )
                         )
-                        ok = True
-                        tier = "tier3_win32_text"
+                        return (res_bool, False)
+
+                    try:
+                        ok, user_typed_during = _dispatch_bg_type(
+                            tx=rx,
+                            ty=ry,
+                            do_clear=should_clear,
+                            do_submit=(submit and not defer_submit),
+                            do_click_focus=(not already_clicked_focus),
+                            abort_on_typing=not submit,
+                        )
+                        tier = "tier3_type_user_interfered" if (user_typed_during and not ok) else "tier3_win32_text"
                     except Exception:
                         ok = False
+
+                    if user_typed_during and not ok and not submit and not should_append:
+                        if wait_for_keyboard_idle(self.server.cua, min_idle_ms=450, max_wait_s=1.5):
+                            rx, ry = self.refresh_live_bounds(matched, rx, ry)
+                            try:
+                                ok, user_typed_during = _dispatch_bg_type(
+                                    tx=rx,
+                                    ty=ry,
+                                    do_clear=True,
+                                    do_submit=False,
+                                    chunk_sz=8,
+                                    inter_s=0.010,
+                                    do_click_focus=True,
+                                    abort_on_typing=True,
+                                )
+                                tier = "tier3_type_user_interfered" if (user_typed_during and not ok) else "tier3_win32_text"
+                            except Exception:
+                                ok = False
 
                     if ok and can_verify_uia and matched is not None:
                         verified, last_val, is_secret = self._poll_uia_readback(
@@ -1489,29 +1634,28 @@ class _WinBatchSession:
                         if not verified and not should_append:
                             rx, ry = self.refresh_live_bounds(matched, rx, ry)
                             try:
-                                win32_background_type(
-                                    self.server.cua,
-                                    self.wid,
-                                    rx,
-                                    ry,
-                                    text_val,
-                                    clear=True,
-                                    submit=False,
-                                    chunk_size=8,
-                                    inter_chunk_s=0.010,
-                                    shift_enter_newlines=shift_enter_newlines,
-                                    click_focus=True,
+                                retry_ok, retry_interfered = _dispatch_bg_type(
+                                    tx=rx,
+                                    ty=ry,
+                                    do_clear=True,
+                                    do_submit=False,
+                                    chunk_sz=8,
+                                    inter_s=0.010,
+                                    do_click_focus=True,
+                                    abort_on_typing=not submit,
                                 )
-                                verified, last_val, is_secret = self._poll_uia_readback(
-                                    matched, text_val, should_append, 8 if len(text_val) > 200 else 6
-                                )
-                                if defer_submit and not verified and is_likely_omnibox and text_val.strip():
-                                    exp_low = text_val.strip().lower()
-                                    act_low = last_val.strip().lower()
-                                    if len(act_low) > len(exp_low) and act_low.startswith(exp_low):
-                                        self.server.cua.dispatch_window_action(self.wid, {"type": "key", "key": "backspace"})
-                                        time.sleep(0.028)
-                                        verified, last_val, is_secret = self._poll_uia_readback(matched, text_val, should_append, 4)
+                                user_typed_during = user_typed_during or retry_interfered
+                                if retry_ok:
+                                    verified, last_val, is_secret = self._poll_uia_readback(
+                                        matched, text_val, should_append, 8 if len(text_val) > 200 else 6
+                                    )
+                                    if defer_submit and not verified and is_likely_omnibox and text_val.strip():
+                                        exp_low = text_val.strip().lower()
+                                        act_low = last_val.strip().lower()
+                                        if len(act_low) > len(exp_low) and act_low.startswith(exp_low):
+                                            self.server.cua.dispatch_window_action(self.wid, {"type": "key", "key": "backspace"})
+                                            time.sleep(0.028)
+                                            verified, last_val, is_secret = self._poll_uia_readback(matched, text_val, should_append, 4)
                             except Exception:
                                 pass
                         if defer_submit and (verified or is_secret):
@@ -1528,12 +1672,18 @@ class _WinBatchSession:
                             tier = "tier3_win32_type_verified"
                         elif not (submit and is_secret):
                             ok = False
-                            tier = (
-                                "tier3_type_truncated"
-                                if (last_val.strip() and last_val != before_val)
-                                else "tier3_type_unverified"
-                            )
+                            if user_typed_during:
+                                tier = "tier3_type_user_interfered"
+                            else:
+                                tier = (
+                                    "tier3_type_truncated"
+                                    if (last_val.strip() and last_val != before_val)
+                                    else "tier3_type_unverified"
+                                )
                             step_detail = describe_text_mismatch(last_val, text_val, is_secret=is_secret)
+                    elif user_typed_during and not ok and can_verify_uia and matched is not None:
+                        _, last_val, is_secret = self._poll_uia_readback(matched, text_val, should_append, 1)
+                        step_detail = describe_text_mismatch(last_val, text_val, is_secret=is_secret)
 
         if not used_fg and tier != "yielded_user_active":
             self.focus_guard.restore_if_stolen(prev_fg, start_pos, self.wid, self.pid, self.server.cua)
@@ -1581,7 +1731,7 @@ class _WinBatchSession:
 
         if not explicit_fg and self.server.uia.is_supported() and hasattr(self.server.uia, "scroll"):
             s_ok, s_tier = self.server.uia.scroll(
-                self.wid, self.bounds, self.root_x + cx, self.root_y + cy, dy, dx, eid=matched["id"] if matched else None
+                self.wid, self.bounds, self.root_x + cx, self.root_y + cy, dy, dx, eid=_uia_eid(matched) if matched else None
             )
             if s_ok:
                 ok = True

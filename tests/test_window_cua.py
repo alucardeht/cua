@@ -1807,6 +1807,26 @@ class WindowCuaTests(unittest.TestCase):
 
             legacy_click.assert_not_called()
 
+    def test_native_macos_client_helpers_cross_platform(self):
+        import _macos_native_client as mnc
+
+        with patch.dict(window_cua.os.environ, {"CUA_AGENT_ID": "env-agent"}, clear=False):
+            self.assertEqual(window_cua.get_active_agent_id(), "env-agent")
+            with window_cua._scoped_agent_id("explicit-agent"):
+                self.assertEqual(window_cua.get_active_agent_id(), "explicit-agent")
+            self.assertEqual(window_cua.get_active_agent_id(), "env-agent")
+        self.assertEqual(mnc.macos_scroll_delta_to_lines(-240), -6)
+        self.assertEqual(mnc.macos_scroll_delta_to_lines(12), 12)
+        summary = mnc.format_native_cua_failure(
+            "wid=77 any_failed=true\n  - click: ok=false tier=window_owned_by_other_agent\n"
+            "--- WINDOW LEASE CONFLICT ---\nowner=worker-1\n--- AX TREE ---\ne1 button"
+        )
+        self.assertIn("tier=window_owned_by_other_agent", summary)
+        self.assertIn("WINDOW LEASE CONFLICT", summary)
+        self.assertIn("owner=worker-1", summary)
+        self.assertNotIn("e1 button", summary)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX stdio pipe client for compiled macOS cua binary")
     def test_native_macos_client_stdio_framing_cli_bridge_agent_id_and_eof_recovery(self):
         fake_bin = self.root / "fake_cua_server.py"
         state_file = self.root / "fake_cua_starts.txt"
@@ -1975,6 +1995,18 @@ for line in sys.stdin:
                 window_cua.dispatch_window_action(42, {"type": "drag", "from_x": 10, "from_y": 20, "to_x": 80, "to_y": 90})
         self.assertEqual(cursor_events[0], (10, 20, True))
         self.assertEqual(cursor_events[-1], (80, 90, False))
+
+        # 6. Raw AX role aliases match simplified roles and is_tab_chrome symmetrically
+        self.assertTrue(window_cua._role_matches("tab", "AXTab"))
+        self.assertTrue(window_cua._role_matches("button", "AXButton"))
+        self.assertTrue(window_cua._role_matches("AXPopUpButton", "AXButton"))
+        self.assertIsNotNone(
+            window_cua._score_query_match(
+                {"label": "Computer files", "role": "AXRadioButton", "is_tab_chrome": True},
+                "computer files",
+                role="AXTab",
+            )
+        )
 
 
 if __name__ == "__main__":

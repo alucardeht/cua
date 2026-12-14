@@ -10,17 +10,28 @@ from typing import Any
 
 
 ROLE_ALIASES: dict[str, set[str]] = {
-    "button": {"button", "splitbutton", "menuitem"},
-    "input": {"input", "edit", "textbox", "document", "combobox"},
-    "textbox": {"input", "edit", "textbox"},
-    "edit": {"input", "edit", "textbox"},
+    "button": {"button", "splitbutton", "menuitem", "menubutton"},
+    "menubutton": {"button", "splitbutton", "combobox", "menubutton"},
+    "input": {"input", "edit", "textbox", "textfield", "textarea", "searchfield", "document", "combobox"},
+    "textbox": {"input", "edit", "textbox", "textfield", "textarea", "searchfield"},
+    "textfield": {"input", "edit", "textbox", "textfield", "textarea", "searchfield"},
+    "textarea": {"input", "edit", "textbox", "textfield", "textarea", "document"},
+    "searchfield": {"input", "edit", "textbox", "textfield", "searchfield", "combobox"},
+    "edit": {"input", "edit", "textbox", "textfield", "textarea", "searchfield"},
     "link": {"link", "hyperlink"},
+    "hyperlink": {"link", "hyperlink"},
     "checkbox": {"checkbox", "checkbutton"},
     "radio": {"radio", "radiobutton"},
-    "combobox": {"combobox", "popupbutton", "menubutton", "dropdown"},
+    "radiobutton": {"radio", "radiobutton"},
+    "combobox": {"combobox", "popupbutton", "menubutton", "dropdown", "select"},
+    "select": {"combobox", "popupbutton", "menubutton", "dropdown", "select"},
+    "dropdown": {"combobox", "popupbutton", "menubutton", "dropdown", "select"},
+    "popupbutton": {"combobox", "popupbutton", "menubutton", "dropdown", "select"},
     "menuitem": {"menuitem"},
     "tab": {"tab", "tabitem"},
+    "tabitem": {"tab", "tabitem"},
     "text": {"text", "statictext", "heading"},
+    "statictext": {"text", "statictext", "heading"},
     "list": {"list", "listitem"},
 }
 
@@ -114,6 +125,7 @@ class ElementCache:
         )
         return {
             "id": eid,
+            "uia_id": str(item.get("uia_id") or eid),
             "role": raw_role,
             "norm_role": simplify_role(raw_role, is_tab=is_tab),
             "label": str(item.get("label") or ""),
@@ -286,9 +298,17 @@ class ElementCache:
         wr = wanted_role.strip().lower()
         if not wr:
             return True
+        if wr.startswith("controltype."):
+            wr = wr[12:]
+        if wr.startswith("ax") and len(wr) > 2:
+            wr = wr[2:]
         norm = str(item.get("norm_role") or simplify_role(item.get("role", ""), is_tab=bool(item.get("is_tab"))))
         raw = str(item.get("role") or "").strip().lower()
-        if wr == "tab":
+        if raw.startswith("controltype."):
+            raw = raw[12:]
+        if raw.startswith("ax") and len(raw) > 2:
+            raw = raw[2:]
+        if wr in {"tab", "tabitem"}:
             return bool(item.get("is_tab")) or norm == "tab" or raw in {"tab", "tabitem"}
         if norm == wr or raw == wr:
             return True

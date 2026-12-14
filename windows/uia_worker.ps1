@@ -14,6 +14,8 @@ $script:Walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $script:Interactive = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 foreach ($r in @('Button','Hyperlink','Edit','ComboBox','CheckBox','RadioButton','MenuItem','TabItem','Slider','ListItem','TreeItem','DataItem','SplitButton')) { [void]$script:Interactive.Add($r) }
 $script:Cache = @{}
+$script:RidCache = @{}
+$script:DocCache = @{}
 $script:WalkCacheReq = New-Object System.Windows.Automation.CacheRequest
 $script:WalkCacheReq.TreeScope = [System.Windows.Automation.TreeScope]::Element
 $script:WalkCacheReq.TreeFilter = [System.Windows.Automation.Automation]::ControlViewCondition
@@ -193,6 +195,8 @@ function Invoke-Extract($req) {
     $freshlyEnabled = [bool]$req.freshly_enabled
     $prefix = ([string]$hwnd) + ':'
     foreach ($k in @($script:Cache.Keys)) { if ($k.StartsWith($prefix)) { $script:Cache.Remove($k) } }
+    foreach ($k in @($script:RidCache.Keys)) { if ($k.StartsWith($prefix)) { $script:RidCache.Remove($k) } }
+    $script:DocCache.Remove($prefix)
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
     if ($null -eq $root) { return @{ ok = $true; items = @(); all_tabs = @(); has_document = $false } }
     $maxAttempts = if ($freshlyEnabled) { 4 } else { 1 }
@@ -481,6 +485,7 @@ function Invoke-Extract($req) {
     $idx = 0
     foreach ($it in $combined) {
         $idx++; $eid = 'e' + [string]$idx; $script:Cache[$prefix + $eid] = $it.el
+        if ($it.runtime_id) { $script:RidCache[$prefix + $it.runtime_id] = $it.el }
         [void]$outList.Add([pscustomobject]@{
             id = $eid; role = $it.role; label = $it.label; value = $it.value; bounds = $it.bounds
             enabled = $it.enabled; selected = $it.selected; is_password = $it.is_password
@@ -492,13 +497,247 @@ function Invoke-Extract($req) {
     foreach ($tb in $tabList) {
         $tIdx++; $tid = 't' + [string]$tIdx
         if (-not $script:Cache.ContainsKey($prefix + $tid)) { $script:Cache[$prefix + $tid] = $tb.el }
+        if ($tb.runtime_id -and (-not $script:RidCache.ContainsKey($prefix + $tb.runtime_id))) { $script:RidCache[$prefix + $tb.runtime_id] = $tb.el }
         [void]$allTabsOut.Add([pscustomobject]@{
             id = $tid; role = $tb.role; label = $tb.label; value = $tb.value; bounds = $tb.bounds
             enabled = $tb.enabled; selected = $tb.selected; is_password = $false
             hwnd = $tb.hwnd; runtime_id = $tb.runtime_id; in_web_content = $tb.in_web_content; is_tab = $true
         })
     }
+    if ($docs.Count -gt 0) {
+        $script:DocCache[$prefix] = $docs[0]
+    }
     return @{ ok = $true; items = $outList.ToArray(); all_tabs = $allTabsOut.ToArray(); has_document = ($docs.Count -gt 0) }
+}
+
+function Test-UiaRoleMatch([string]$ct, [string]$filter, [bool]$relaxButtonPopup = $true) {
+    if ([string]::IsNullOrWhiteSpace($filter)) { return $true }
+    $rf = $filter.Trim().ToLowerInvariant()
+    if ($rf.StartsWith('controltype.')) { $rf = $rf.Substring(12) }
+    if ($rf.StartsWith('ax') -and $rf.Length -gt 2) { $rf = $rf.Substring(2) }
+    $c = ($ct -replace '^ControlType\.', '').Trim().ToLowerInvariant()
+    if ($c -eq $rf) { return $true }
+    switch ($rf) {
+        'button' {
+            if ($c -in @('button', 'splitbutton', 'menuitem', 'menubutton')) { return $true }
+            if ($relaxButtonPopup -and $c -in @('combobox', 'popupbutton')) { return $true }
+            return $false
+        }
+        'input' { return ($c -in @('edit', 'textbox', 'textfield', 'textarea', 'searchfield', 'document', 'combobox')) }
+        'textbox' { return ($c -in @('edit', 'textbox', 'textfield', 'textarea', 'searchfield')) }
+        'textfield' { return ($c -in @('edit', 'textbox', 'textfield', 'textarea', 'searchfield')) }
+        'textarea' { return ($c -in @('edit', 'textbox', 'textfield', 'textarea', 'document')) }
+        'searchfield' { return ($c -in @('edit', 'textbox', 'textfield', 'searchfield', 'combobox')) }
+        'edit' { return ($c -in @('edit', 'textbox', 'textfield', 'textarea', 'searchfield')) }
+        'link' { return ($c -in @('hyperlink', 'link')) }
+        'hyperlink' { return ($c -in @('hyperlink', 'link')) }
+        'checkbox' { return ($c -in @('checkbox', 'checkbutton')) }
+        'radio' { return ($c -in @('radiobutton', 'radio')) }
+        'radiobutton' { return ($c -in @('radiobutton', 'radio')) }
+        'combobox' { return ($c -in @('combobox', 'popupbutton', 'menubutton', 'dropdown', 'select')) }
+        'select' { return ($c -in @('combobox', 'popupbutton', 'menubutton', 'dropdown', 'select')) }
+        'dropdown' { return ($c -in @('combobox', 'popupbutton', 'menubutton', 'dropdown', 'select')) }
+        'tab' { return ($c -in @('tabitem', 'tab')) }
+        'tabitem' { return ($c -in @('tabitem', 'tab')) }
+        'text' { return ($c -in @('text', 'statictext', 'heading')) }
+        'list' { return ($c -in @('list', 'listitem')) }
+        default { return $false }
+    }
+}
+
+function Get-OffscreenDirection([double]$rx, [double]$ry, [double]$rw, [double]$rh, [double]$vpL, [double]$vpT, [double]$vpR, [double]$vpB) {
+    if ($rh -le 2.0) {
+        if ($ry -ge ($vpB - 6.0)) { return 'below' }
+        if (($ry + $rh) -le ($vpT + 6.0)) { return 'above' }
+    }
+    if ($rw -le 2.0) {
+        if ($rx -ge ($vpR - 6.0)) { return 'right' }
+        if (($rx + $rw) -le ($vpL + 6.0)) { return 'left' }
+    }
+    if ($ry -ge ($vpB - 4.0)) { return 'below' }
+    if (($ry + $rh) -le ($vpT + 4.0)) { return 'above' }
+    if ($rx -ge ($vpR - 4.0)) { return 'right' }
+    if (($rx + $rw) -le ($vpL + 4.0)) { return 'left' }
+    if (($rx + $rw) -gt $vpL -and ($ry + $rh) -gt $vpT -and $rx -lt $vpR -and $ry -lt $vpB) { return 'in_view' }
+    return 'below'
+}
+
+function Get-SearchStartRoot([int64]$hwnd, [int]$rx0, [int]$ry0, [int]$rw0, [int]$rh0) {
+    $prefix = ([string]$hwnd) + ':'
+    $vpL = 0.0; $vpT = 0.0; $vpR = [double]$rw0; $vpB = [double]$rh0
+    if ($script:DocCache.ContainsKey($prefix)) {
+        $docObj = $script:DocCache[$prefix]
+        try {
+            $dEl = $docObj.el
+            $dRect = $dEl.Current.BoundingRectangle
+            if (-not $dRect.IsEmpty -and $dRect.Width -gt 20 -and $dRect.Height -gt 20) {
+                $vpL = [Math]::Max(0.0, [double]($dRect.X - $rx0))
+                $vpT = [Math]::Max(0.0, [double]($dRect.Y - $ry0))
+                $vpR = [Math]::Min([double]$rw0, [double]($dRect.Right - $rx0))
+                $vpB = [Math]::Min([double]$rh0, [double]($dRect.Bottom - $ry0))
+            }
+            return [pscustomobject]@{ root = $dEl; vpL = $vpL; vpT = $vpT; vpR = $vpR; vpB = $vpB }
+        } catch {
+            $script:DocCache.Remove($prefix)
+        }
+    }
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+    if ($null -eq $root) { return $null }
+    # Quick bounded scan for a Document subtree inside browser windows
+    $dq = New-Object System.Collections.Queue
+    $dq.Enqueue([pscustomobject]@{ el = $root; cached = $false })
+    $dVis = 0
+    while ($dq.Count -gt 0 -and $dVis -lt 320) {
+        $cur = $dq.Dequeue(); $el = $cur.el; $dVis++
+        try {
+            $ct = if ([bool]$cur.cached) { $el.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', '' } else { $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '' }
+            if ($ct -eq 'Document') {
+                $dRect = if ([bool]$cur.cached) { $el.Cached.BoundingRectangle } else { $el.Current.BoundingRectangle }
+                if (-not $dRect.IsEmpty -and $dRect.Width -gt 20 -and $dRect.Height -gt 20) {
+                    $vpL = [Math]::Max(0.0, [double]($dRect.X - $rx0))
+                    $vpT = [Math]::Max(0.0, [double]($dRect.Y - $ry0))
+                    $vpR = [Math]::Min([double]$rw0, [double]($dRect.Right - $rx0))
+                    $vpB = [Math]::Min([double]$rh0, [double]($dRect.Bottom - $ry0))
+                }
+                $script:DocCache[$prefix] = [pscustomobject]@{ el = $el; rect = @([int]$vpL, [int]$vpT, [int]($vpR - $vpL), [int]($vpB - $vpT)) }
+                return [pscustomobject]@{ root = $el; vpL = $vpL; vpT = $vpT; vpR = $vpR; vpB = $vpB }
+            }
+            if ($ct -eq 'MenuBar' -or $ct -eq 'ScrollBar') { continue }
+            $ch = $script:Walker.GetFirstChild($el, $script:WalkCacheReq); $cc = 0
+            while ($null -ne $ch -and $cc -lt 80 -and $dq.Count -lt 600) {
+                $dq.Enqueue([pscustomobject]@{ el = $ch; cached = $true })
+                $ch = $script:Walker.GetNextSibling($ch, $script:WalkCacheReq); $cc++
+            }
+        } catch {}
+    }
+    return [pscustomobject]@{ root = $root; vpL = $vpL; vpT = $vpT; vpR = $vpR; vpB = $vpB }
+}
+
+function Find-OffscreenNodes([int64]$hwnd, [int]$rx0, [int]$ry0, [int]$rw0, [int]$rh0, [string]$query, [string]$role, [int]$maxMatches = 8) {
+    $qNorm = if ($null -ne $query) { $query.Trim().ToLowerInvariant() } else { '' }
+    if ([string]::IsNullOrEmpty($qNorm)) { return @() }
+    $startInfo = Get-SearchStartRoot $hwnd $rx0 $ry0 $rw0 $rh0
+    if ($null -eq $startInfo) { return @() }
+    $q = New-Object System.Collections.Queue
+    $q.Enqueue([pscustomobject]@{ el = $startInfo.root; cached = $false })
+    $visited = 0
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $hits = New-Object System.Collections.ArrayList
+    while ($q.Count -gt 0 -and $visited -lt 2200 -and $hits.Count -lt $maxMatches) {
+        $cur = $q.Dequeue(); $el = $cur.el; $visited++
+        try {
+            $sn = Get-NodeSnap $el ([bool]$cur.cached)
+            $ct = $sn.ct
+            if ($ct -eq 'ScrollBar' -or $ct -eq 'MenuBar') { continue }
+            $r = $sn.rect
+            $hasRect = (-not $r.IsEmpty -and -not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Y) -and -not [double]::IsNaN($r.X))
+            if ($hasRect -and ([Math]::Max($r.Width, $r.Height) -ge 4.0) -and ([Math]::Min($r.Width, $r.Height) -ge 1.0)) {
+                if ($script:Interactive.Contains($ct) -or $ct -eq 'Text') {
+                    $cleanName = $sn.name.Replace([string][char]0x200B, '').Replace("`r", ' ').Replace("`n", ' ').Trim()
+                    $cleanVal = ''
+                    if ($ct -eq 'Edit' -or $ct -eq 'ComboBox') {
+                        $vp = $null
+                        try {
+                            $gotVp = if ([bool]$cur.cached) { $el.TryGetCachedPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) } else { $el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) }
+                            if ($gotVp -and $null -ne $vp) {
+                                $cleanVal = (if ([bool]$cur.cached) { [string]$vp.Cached.Value } else { [string]$vp.Current.Value }).Trim()
+                            }
+                        } catch {}
+                    }
+                    $lblLow = $cleanName.ToLowerInvariant()
+                    $valLow = $cleanVal.ToLowerInvariant()
+                    if ($lblLow.Contains($qNorm) -or $valLow.Contains($qNorm)) {
+                        if (Test-UiaRoleMatch $ct $role $true) {
+                            $relX = [double]($r.X - $rx0); $relY = [double]($r.Y - $ry0)
+                            $dir = Get-OffscreenDirection $relX $relY $r.Width $r.Height $startInfo.vpL $startInfo.vpT $startInfo.vpR $startInfo.vpB
+                            $dedup = "$ct|$cleanName|$cleanVal|$([int][Math]::Floor($relX / 8))|$([int][Math]::Floor($relY / 8))"
+                            if (-not $seen.Contains($dedup)) {
+                                [void]$seen.Add($dedup)
+                                $score = 0
+                                if ($lblLow -eq $qNorm -or $valLow -eq $qNorm) { $score += 100 }
+                                elseif ($lblLow.StartsWith($qNorm) -or $valLow.StartsWith($qNorm)) { $score += 70 }
+                                else { $score += 50 }
+                                if ($ct -ne 'Text') { $score += 12 }
+                                if ($sn.enabled) { $score += 4 }
+                                [void]$hits.Add([pscustomobject]@{
+                                    el = $el; role = $ct; label = $cleanName; value = $cleanVal
+                                    bounds = @([int][Math]::Round($relX), [int][Math]::Round($relY), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
+                                    direction = $dir; runtime_id = $sn.rid; score = $score
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            $ch = $script:Walker.GetFirstChild($el, $script:WalkCacheReq); $cc = 0
+            while ($null -ne $ch -and $cc -lt 180 -and $q.Count -lt 4000) {
+                $q.Enqueue([pscustomobject]@{ el = $ch; cached = $true })
+                $ch = $script:Walker.GetNextSibling($ch, $script:WalkCacheReq); $cc++
+            }
+        } catch {}
+    }
+    if ($hits.Count -gt 1) {
+        return @($hits | Sort-Object -Property score -Descending)
+    }
+    return $hits.ToArray()
+}
+
+function Invoke-SearchOffscreenOp($req) {
+    $hwnd = [int64]$req.hwnd; $rx0 = [int]$req.root_x; $ry0 = [int]$req.root_y
+    $rw0 = [int]$req.root_w; $rh0 = [int]$req.root_h
+    $query = [string]$req.query; $role = [string]$req.role
+    $maxM = if ($req.max_matches) { [int]$req.max_matches } else { 8 }
+    $found = @(Find-OffscreenNodes $hwnd $rx0 $ry0 $rw0 $rh0 $query $role $maxM)
+    $out = New-Object System.Collections.ArrayList
+    foreach ($h in $found) {
+        [void]$out.Add([pscustomobject]@{
+            role = $h.role; label = $h.label; value = $h.value
+            bounds = $h.bounds; direction = $h.direction; runtime_id = $h.runtime_id
+        })
+    }
+    return @{ ok = $true; matches = $out.ToArray() }
+}
+
+function Invoke-ScrollToOp($req) {
+    $hwnd = [int64]$req.hwnd; $rx0 = [int]$req.root_x; $ry0 = [int]$req.root_y
+    $rw0 = [int]$req.root_w; $rh0 = [int]$req.root_h
+    $query = [string]$req.query; $role = [string]$req.role
+    $nth = if ($null -ne $req.nth) { [int]$req.nth } else { 0 }
+    $found = @(Find-OffscreenNodes $hwnd $rx0 $ry0 $rw0 $rh0 $query $role 8)
+    if ($found.Count -eq 0) {
+        return @{ ok = $false; tier = 'target_not_found' }
+    }
+    $pickIdx = if ($nth -ge 0 -and $nth -lt $found.Count) { $nth } else { 0 }
+    $hit = $found[$pickIdx]
+    $target = $hit.el
+    $startInfo = Get-SearchStartRoot $hwnd $rx0 $ry0 $rw0 $rh0
+    if ($hit.direction -eq 'in_view') {
+        return @{ ok = $true; tier = 'already_in_view'; bounds = $hit.bounds; direction = 'in_view'; runtime_id = $hit.runtime_id }
+    }
+    $beforeRect = try { $target.Current.BoundingRectangle } catch { $null }
+    $scrolled = $false
+    $sip = $null
+    try {
+        if ($target.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$sip)) {
+            $sip.ScrollIntoView()
+            Start-Sleep -Milliseconds 65
+            $afterRect = try { $target.Current.BoundingRectangle } catch { $null }
+            $movedV = Test-RectMovedForScroll $beforeRect $afterRect $true 2.0
+            $movedH = Test-RectMovedForScroll $beforeRect $afterRect $false 2.0
+            $afterRel = Get-RelBounds $target $rx0 $ry0
+            $afterDir = $hit.direction
+            if ($null -ne $afterRel -and $null -ne $startInfo) {
+                $afterDir = Get-OffscreenDirection ([double]$afterRel[0]) ([double]$afterRel[1]) ([double]$afterRel[2]) ([double]$afterRel[3]) $startInfo.vpL $startInfo.vpT $startInfo.vpR $startInfo.vpB
+            }
+            if ($afterDir -eq 'in_view' -or $movedV -or $movedH) {
+                $outBounds = if ($null -ne $afterRel) { $afterRel } else { $hit.bounds }
+                return @{ ok = $true; tier = 'tier1_uia_scroll_to'; bounds = $outBounds; direction = $afterDir; runtime_id = $hit.runtime_id }
+            }
+        }
+    } catch {}
+    $finalRel = Get-RelBounds $target $rx0 $ry0
+    $fallbackBounds = if ($null -ne $finalRel) { $finalRel } else { $hit.bounds }
+    return @{ ok = $false; tier = 'scroll_to_no_move'; bounds = $fallbackBounds; direction = $hit.direction; runtime_id = $hit.runtime_id }
 }
 
 function Invoke-ScrollOp($req) {
@@ -630,10 +869,27 @@ function Invoke-ActOp($req) {
     $kind = ([string]$req.kind).ToLowerInvariant(); $actionName = [string]$req.action
     $value = if ($null -eq $req.value) { '' } else { [string]$req.value }
     $rx0 = [int]$req.root_x; $ry0 = [int]$req.root_y; $isTab = [bool]$req.is_tab
-    $key = ([string]$hwnd) + ':' + $eid; $target = $null
-    if ($eid -and $script:Cache.ContainsKey($key)) {
-        $cand = $script:Cache[$key]
+    $prefix = ([string]$hwnd) + ':'
+    $key = $prefix + $eid; $target = $null
+    if ($rid -and $script:RidCache.ContainsKey($prefix + $rid)) {
+        $cand = $script:RidCache[$prefix + $rid]
         try { $null = $cand.Current.ControlType; $target = $cand } catch { $target = $null }
+    }
+    if ($null -eq $target -and $eid -and $script:Cache.ContainsKey($key)) {
+        $cand = $script:Cache[$key]
+        try {
+            $null = $cand.Current.ControlType
+            if ($rid) {
+                $candRid = ''
+                try {
+                    $rawCR = $cand.GetRuntimeId()
+                    if ($rawCR -is [System.Array]) { $candRid = ($rawCR -join '.') }
+                } catch {}
+                if (-not $candRid -or $candRid -eq $rid) { $target = $cand }
+            } else {
+                $target = $cand
+            }
+        } catch { $target = $null }
     }
     if ($null -eq $target -and $rid) {
         try {
@@ -738,12 +994,14 @@ while ($true) {
         if ($op -eq 'quit') { break }
         elseif ($op -eq 'ping') { $res = @{ ok = $true } }
         elseif ($op -eq 'clear') {
-            if ($null -eq $req.hwnd -or [string]$req.hwnd -eq '') { $script:Cache.Clear() }
-            else { $pfx = ([string]$req.hwnd) + ':'; foreach ($k in @($script:Cache.Keys)) { if ($k.StartsWith($pfx)) { $script:Cache.Remove($k) } } }
+            if ($null -eq $req.hwnd -or [string]$req.hwnd -eq '') { $script:Cache.Clear(); $script:RidCache.Clear(); $script:DocCache.Clear() }
+            else { $pfx = ([string]$req.hwnd) + ':'; foreach ($k in @($script:Cache.Keys)) { if ($k.StartsWith($pfx)) { $script:Cache.Remove($k) } }; foreach ($k in @($script:RidCache.Keys)) { if ($k.StartsWith($pfx)) { $script:RidCache.Remove($k) } }; $script:DocCache.Remove($pfx) }
             $res = @{ ok = $true }
         }
         elseif ($op -eq 'extract') { $res = Invoke-Extract $req }
         elseif ($op -eq 'scroll') { $res = Invoke-ScrollOp $req }
+        elseif ($op -eq 'search_offscreen') { $res = Invoke-SearchOffscreenOp $req }
+        elseif ($op -eq 'scroll_to') { $res = Invoke-ScrollToOp $req }
         elseif ($op -eq 'act') { $res = Invoke-ActOp $req }
         else { $res = @{ ok = $false; error = 'unknown_op' } }
         [Console]::Out.WriteLine(($res | ConvertTo-Json -Compress -Depth 5))

@@ -68,7 +68,16 @@ def parse_modifiers(step: dict[str, Any]) -> list[str]:
 
 
 def normalize_field_text(raw: str) -> str:
-    s = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip().lower()
+    s = (
+        (raw or "")
+        .replace("\u00a0", " ")
+        .replace("\u2007", " ")
+        .replace("\u202f", " ")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+        .lower()
+    )
     for prefix in ("https://", "http://"):
         if s.startswith(prefix):
             s = s[len(prefix) :]
@@ -495,7 +504,35 @@ def win32_background_scroll(cua_mod: Any, wid: int, rx: int, ry: int, dy_lines: 
     return True
 
 
-def win32_background_type(
+def _detect_mid_typing_physical_keystroke(
+    cua_mod: Any, start_mono: float, start_cursor: tuple[int, int] | None
+) -> bool:
+    """Detect physical user keyboard input arriving during background PostMessageW typing."""
+    elapsed_ms = (time.monotonic() - start_mono) * 1000.0
+    if elapsed_ms < 25.0:
+        return False
+    get_idle = getattr(cua_mod, "get_idle_ms", None)
+    if not callable(get_idle):
+        return False
+    try:
+        idle_ms = int(get_idle() or 0)
+    except Exception:
+        return False
+    if idle_ms >= 250 or idle_ms >= (elapsed_ms - 15.0):
+        return False
+    # PostMessageW never updates GetLastInputInfo; ignore pure mouse movement so cursor drift does not false-trigger.
+    get_pos = getattr(cua_mod, "get_cursor_pos", None)
+    if start_cursor is not None and callable(get_pos):
+        try:
+            cur_pos = get_pos()
+            if cur_pos is not None and (abs(cur_pos[0] - start_cursor[0]) > 3 or abs(cur_pos[1] - start_cursor[1]) > 3):
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def win32_background_type_detailed(
     cua_mod: Any,
     wid: int,
     rx: int | None,
@@ -507,7 +544,8 @@ def win32_background_type(
     inter_chunk_s: float = 0.004,
     shift_enter_newlines: bool = False,
     click_focus: bool = True,
-) -> bool:
+    abort_on_user_typing: bool = False,
+) -> tuple[bool, bool]:
     if not is_live_win32() or not hasattr(cua_mod, "_resolve_windows_target_point_full"):
         payload: dict[str, Any] = {"type": "set_value", "value": text, "clear": clear, "submit": submit}
         if shift_enter_newlines:
@@ -516,7 +554,7 @@ def win32_background_type(
             payload["x"] = int(rx)
             payload["y"] = int(ry)
         cua_mod.dispatch_window_action(wid, payload)
-        return True
+        return (True, False)
     user32 = ctypes.windll.user32
     hwnd = ctypes.wintypes.HWND(int(wid))
     if rx is not None and ry is not None:
@@ -538,8 +576,19 @@ def win32_background_type(
         time.sleep(0.025)
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     is_long = len(normalized) > 40 or ("\n" in normalized)
+    start_mono = time.monotonic()
+    get_pos = getattr(cua_mod, "get_cursor_pos", None)
+    try:
+        start_cursor = get_pos() if callable(get_pos) else None
+    except Exception:
+        start_cursor = None
+    user_typed_during = False
     sent_in_chunk = 0
-    for ch in normalized:
+    for idx, ch in enumerate(normalized):
+        if idx > 0 and sent_in_chunk == 0 and _detect_mid_typing_physical_keystroke(cua_mod, start_mono, start_cursor):
+            user_typed_during = True
+            if abort_on_user_typing:
+                return (False, True)
         if ch == "\n":
             if shift_enter_newlines and hasattr(cua_mod, "_send_windows_key_chord"):
                 cua_mod._send_windows_key_chord(user32, msg_hwnd, VK_RETURN, ["shift"], cls_name=cls_name)
@@ -563,11 +612,45 @@ def win32_background_type(
         if is_long and chunk_size > 0 and sent_in_chunk >= chunk_size:
             sent_in_chunk = 0
             time.sleep(inter_chunk_s)
+    if _detect_mid_typing_physical_keystroke(cua_mod, start_mono, start_cursor):
+        user_typed_during = True
+        if abort_on_user_typing:
+            return (False, True)
     if submit:
         time.sleep(0.05)
         user32.PostMessageW(msg_hwnd, WM_KEYDOWN, VK_RETURN, 0)
         user32.PostMessageW(msg_hwnd, WM_KEYUP, VK_RETURN, 0)
-    return True
+    return (True, user_typed_during)
+
+
+def win32_background_type(
+    cua_mod: Any,
+    wid: int,
+    rx: int | None,
+    ry: int | None,
+    text: str,
+    clear: bool,
+    submit: bool,
+    chunk_size: int = 16,
+    inter_chunk_s: float = 0.004,
+    shift_enter_newlines: bool = False,
+    click_focus: bool = True,
+) -> bool:
+    ok, _ = win32_background_type_detailed(
+        cua_mod,
+        wid,
+        rx,
+        ry,
+        text,
+        clear=clear,
+        submit=submit,
+        chunk_size=chunk_size,
+        inter_chunk_s=inter_chunk_s,
+        shift_enter_newlines=shift_enter_newlines,
+        click_focus=click_focus,
+        abort_on_user_typing=False,
+    )
+    return ok
 
 
 def win32_background_drag(

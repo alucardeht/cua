@@ -2527,6 +2527,22 @@ def _extract_elements_safe(
             return extract_window_elements(window_id)
 
 
+def _canonical_role_filter(wanted_role: str) -> str:
+    wr = str(wanted_role or "").strip().lower()
+    if not wr:
+        return ""
+    if wr in ROLE_MATCH_ALIASES:
+        return wr
+    for canon, aliases in ROLE_MATCH_ALIASES.items():
+        if wr in aliases:
+            return canon
+    if wr.startswith("ax") and len(wr) > 2:
+        stripped = wr[2:]
+        if stripped in ROLE_MATCH_ALIASES:
+            return stripped
+    return wr
+
+
 def _role_matches(elem_role: str, wanted_role: str) -> bool:
     if not wanted_role:
         return True
@@ -2534,7 +2550,10 @@ def _role_matches(elem_role: str, wanted_role: str) -> bool:
     wr = str(wanted_role or "").strip().lower()
     if er == wr or wr in er:
         return True
-    aliases = ROLE_MATCH_ALIASES.get(wr)
+    canon = _canonical_role_filter(wr)
+    if er == canon:
+        return True
+    aliases = ROLE_MATCH_ALIASES.get(canon)
     return bool(aliases and er in aliases)
 
 
@@ -2542,7 +2561,7 @@ def _score_query_match(elem: dict, q_norm: str, role: str = None, exact: bool = 
     if not isinstance(elem, dict):
         return None
     role_ok = _role_matches(elem.get("role", ""), role)
-    if not role_ok and role and str(role).strip().lower() == "tab" and bool(elem.get("is_tab_chrome")):
+    if not role_ok and role and _canonical_role_filter(role) == "tab" and bool(elem.get("is_tab_chrome")):
         role_ok = True
     if not role_ok:
         return None

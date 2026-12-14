@@ -131,6 +131,18 @@ def make_fake_cua_mod(fail_dispatch=False, img_size=(1600, 900), title="Demo Win
 
 
 class CuaWindowsMcpTests(unittest.TestCase):
+    def setUp(self):
+        self._coord_tmp = tempfile.TemporaryDirectory()
+        self._prev_coord_dir = os.environ.get("CUA_COORD_DIR")
+        os.environ["CUA_COORD_DIR"] = self._coord_tmp.name
+
+    def tearDown(self):
+        if self._prev_coord_dir is None:
+            os.environ.pop("CUA_COORD_DIR", None)
+        else:
+            os.environ["CUA_COORD_DIR"] = self._prev_coord_dir
+        self._coord_tmp.cleanup()
+
     def test_jsonrpc_newline_and_content_length_framing(self):
         server = win_mcp.CuaWindowsServer(cua_mod=make_fake_cua_mod(), uia_worker=FakeUIAWorker())
         requests = [
@@ -1719,6 +1731,18 @@ class LiveWindowsMcpIntegrationTests(unittest.TestCase):
 
 
 class Phase1To3HardeningAndParityTests(unittest.TestCase):
+    def setUp(self):
+        self._coord_tmp = tempfile.TemporaryDirectory()
+        self._prev_coord_dir = os.environ.get("CUA_COORD_DIR")
+        os.environ["CUA_COORD_DIR"] = self._coord_tmp.name
+
+    def tearDown(self):
+        if self._prev_coord_dir is None:
+            os.environ.pop("CUA_COORD_DIR", None)
+        else:
+            os.environ["CUA_COORD_DIR"] = self._prev_coord_dir
+        self._coord_tmp.cleanup()
+
     def test_schema_json_single_source_of_truth_and_typed_properties(self):
         schema_path = WINDOWS_MCP_DIR.parent / "schema.json"
         canonical = json.loads(schema_path.read_text(encoding="utf-8"))
@@ -1881,6 +1905,207 @@ class Phase1To3HardeningAndParityTests(unittest.TestCase):
         with self.assertRaises(ImportError) as err:
             win_mcp.validate_win32_engine_contract(IncompleteStub())
         self.assertIn("_capture_window_image", str(err.exception))
+
+    def test_windows_junction_relative_path_role_aliases_offscreen_scroll_to_fg_submit_and_interference(self):
+        import win_batch
+        import win_cache
+        import win_capture
+        from unittest.mock import patch
+
+        # 1. NBSP variants normalize identically in normalize_field_text & text_value_matches
+        self.assertEqual(
+            win_input.normalize_field_text("A\u00a0B\u2007C\u202fD"),
+            "a b c d",
+        )
+        self.assertTrue(win_input.text_value_matches("hello\u202fworld\u2007now", "hello world now"))
+
+        # 2. Windows NTFS junction ancestor rejection (works unprivileged on Windows) & relative path ancestor walk
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_dir = root / "real_target" / "nested"
+            real_dir.mkdir(parents=True)
+            junc = root / "junc_ancestor"
+            created_junc = False
+            if sys.platform == "win32":
+                try:
+                    import _winapi
+
+                    _winapi.CreateJunction(str(root / "real_target"), str(junc))
+                    created_junc = True
+                except (ImportError, OSError):
+                    created_junc = False
+            if created_junc:
+                try:
+                    with self.assertRaises(ValueError):
+                        win_capture.validate_safe_image_output_path(str(junc / "nested" / "shot.png"))
+                    prev_cwd = os.getcwd()
+                    try:
+                        os.chdir(str(junc / "nested"))
+                        with self.assertRaises(ValueError):
+                            win_capture.validate_safe_image_output_path("relative_shot.png")
+                    finally:
+                        os.chdir(prev_cwd)
+                finally:
+                    try:
+                        os.rmdir(junc)
+                    except OSError:
+                        pass
+
+        # 3. Cross-platform role aliases (AX prefixes, select, textarea, searchfield)
+        cache = win_cache.ElementCache()
+        cache.set_entries(
+            99,
+            [
+                {"id": "e1", "role": "ComboBox", "label": "Country", "value": "BR", "bounds": [10, 10, 120, 24]},
+                {"id": "e2", "role": "Edit", "label": "Description", "value": "", "bounds": [10, 44, 200, 60]},
+                {"id": "e3", "role": "Button", "label": "Submit", "value": "", "bounds": [10, 114, 90, 28]},
+                {"id": "e4", "role": "CheckBox", "label": "Agree", "value": "", "bounds": [10, 150, 24, 24]},
+            ],
+        )
+        self.assertEqual(cache.lookup(99, query="Country", role="select")["id"], "e1")
+        self.assertEqual(cache.lookup(99, query="Country", role="AXComboBox")["id"], "e1")
+        self.assertEqual(cache.lookup(99, query="Description", role="textarea")["id"], "e2")
+        self.assertEqual(cache.lookup(99, query="Description", role="searchfield")["id"], "e2")
+        self.assertEqual(cache.lookup(99, query="Submit", role="AXButton")["id"], "e3")
+        self.assertEqual(cache.lookup(99, query="Agree", role="AXCheckBox")["id"], "e4")
+
+        # 4. Offscreen cua_observe query reporting + offscreen scroll_to (direct + fallback)
+        cua_mod = make_fake_cua_mod()
+        top_items = [
+            {"id": "e1", "role": "Button", "label": "Top Button", "value": "", "bounds": [20, 40, 100, 30], "runtime_id": "1.1"},
+        ]
+        bottom_items = [
+            {"id": "e1", "role": "Button", "label": "Top Button", "value": "", "bounds": [20, 40, 100, 30], "runtime_id": "1.1"},
+            {"id": "e2", "role": "Button", "label": "Bottom Confirm Button", "value": "", "bounds": [20, 600, 180, 32], "runtime_id": "1.2"},
+        ]
+
+        class OffscreenUIAWorker(FakeUIAWorker):
+            def __init__(self):
+                super().__init__(top_items)
+                self.scrolled = False
+                self.mode = "direct"
+
+            def extract_full(self, wid, bounds, **kw):
+                items = bottom_items if self.scrolled else top_items
+                return (list(items), [], True, True)
+
+            def search_offscreen(self, wid, bounds, query, role=None, max_matches=8):
+                if "bottom confirm" in query.lower() and not self.scrolled:
+                    return [{"role": "Button", "label": "Bottom Confirm Button", "value": "", "bounds": [20, 1180, 180, 32], "direction": "below", "runtime_id": "1.2"}]
+                return []
+
+            def scroll_to(self, wid, bounds, query, role=None, nth=0):
+                if "bottom confirm" in query.lower():
+                    if self.mode == "direct":
+                        self.scrolled = True
+                        return {"ok": True, "tier": "tier1_uia_scroll_to", "bounds": [20, 600, 180, 32], "direction": "in_view", "runtime_id": "1.2"}
+                    return {"ok": False, "tier": "scroll_to_no_move", "bounds": [20, 1180, 180, 32], "direction": "below", "runtime_id": "1.2"}
+                return {"ok": False, "tier": "target_not_found"}
+
+        off_uia = OffscreenUIAWorker()
+        srv = win_mcp.CuaWindowsServer(cua_mod=cua_mod, uia_worker=off_uia)
+        obs_off = srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": False, "query": "Bottom Confirm Button"})
+        obs_txt = obs_off["content"][0]["text"]
+        self.assertIn("OFFSCREEN MATCHES", obs_txt)
+        self.assertIn("offscreen(below)", obs_txt)
+        self.assertIn("Bottom Confirm Button", obs_txt)
+
+        act_direct = srv.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "scroll_to", "query": "Bottom Confirm Button"}], "observe_after": False, "image": "never", "settle_ms": 0},
+        )
+        self.assertIn("any_failed=false", act_direct["content"][0]["text"])
+        self.assertIn("tier=tier1_uia_scroll_to", act_direct["content"][0]["text"])
+
+        # Fallback background scroll when ScrollIntoView reports scroll_to_no_move
+        off_uia.scrolled = False
+        off_uia.mode = "fallback"
+        srv.cache.clear(4242)
+        srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": False})
+
+        def _scroll_reveals(*_a, **_kw):
+            off_uia.scrolled = True
+            return True
+
+        with patch.object(win_batch, "win32_background_scroll", side_effect=_scroll_reveals):
+            act_fb = srv.handle_tool_call(
+                "cua_act",
+                {"window_id": 4242, "actions": [{"type": "scroll_to", "query": "Bottom Confirm Button"}], "observe_after": False, "image": "never", "settle_ms": 0},
+            )
+        self.assertIn("any_failed=false", act_fb["content"][0]["text"])
+        self.assertIn("tier=tier3_bg_scroll_to", act_fb["content"][0]["text"])
+
+        # 5. Foreground type(submit=True) withholds Return on readback mismatch
+        fg_items = [
+            {"id": "e1", "role": "Edit", "label": "Title", "value": "", "bounds": [20, 40, 240, 28], "runtime_id": "1.1", "in_web_content": True},
+        ]
+
+        class BadFgReadbackUIA(FakeUIAWorker):
+            def act_detailed(self, wid, eid=None, runtime_id=None, kind="read_state", **kw):
+                if kind == "read_state":
+                    return {"ok": True, "value": "Corrupted FG Value", "focused": True, "is_password": False}
+                return super().act_detailed(wid, eid=eid, runtime_id=runtime_id, kind=kind, **kw)
+
+        fg_cua = make_fake_cua_mod()
+        fg_srv = win_mcp.CuaWindowsServer(cua_mod=fg_cua, uia_worker=BadFgReadbackUIA(fg_items))
+        fg_srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": False})
+        sent_fg_keys: list[str] = []
+        with (
+            patch.object(win_batch, "is_live_win32", return_value=True),
+            patch.object(win_batch, "is_user_hid_active", return_value=False),
+            patch.object(win_batch, "sendinput_click", return_value=True),
+            patch.object(win_batch, "sendinput_unicode_text", return_value=True),
+            patch.object(win_batch, "sendinput_key_chord", side_effect=lambda _m, k, **_kw: sent_fg_keys.append(k) or True),
+        ):
+            fg_res = fg_srv.handle_tool_call(
+                "cua_act",
+                {
+                    "window_id": 4242,
+                    "actions": [{"type": "type", "id": "e1", "value": "Expected Clean Value", "foreground": True, "submit": True}],
+                    "observe_after": False,
+                    "image": "never",
+                    "settle_ms": 0,
+                },
+            )
+        fg_txt = fg_res["content"][0]["text"]
+        self.assertIn("any_failed=true", fg_txt)
+        self.assertIn("tier=tier4_type_mismatch", fg_txt)
+        self.assertIn("diff_at=", fg_txt)
+        self.assertNotIn("return", sent_fg_keys)
+
+        # 6. Mid-typing physical user keystroke detector ignores pure mouse motion and flags stationary idle drop
+        stationary_mod = types.SimpleNamespace(get_idle_ms=lambda: 10, get_cursor_pos=lambda: (200, 200))
+        moved_mouse_mod = types.SimpleNamespace(get_idle_ms=lambda: 10, get_cursor_pos=lambda: (250, 200))
+        t_start = time.monotonic() - 0.12
+        self.assertTrue(win_input._detect_mid_typing_physical_keystroke(stationary_mod, t_start, (200, 200)))
+        self.assertFalse(win_input._detect_mid_typing_physical_keystroke(moved_mouse_mod, t_start, (200, 200)))
+
+        # 7. preserve_ids remapping keeps original uia_id intact so UIA worker acts on the right cached element
+        cache.set_entries(
+            77,
+            [
+                {"id": "e1", "role": "Button", "label": "Save", "bounds": [10, 10, 80, 24], "runtime_id": "1.1"},
+                {"id": "e2", "role": "Button", "label": "Cancel", "bounds": [100, 10, 80, 24], "runtime_id": "1.2"},
+                {"id": "e3", "role": "Text", "label": "Idle", "bounds": [10, 50, 80, 24], "runtime_id": "1.3"},
+                {"id": "e4", "role": "Text", "label": "Count", "bounds": [100, 50, 80, 24], "runtime_id": "1.4"},
+            ],
+        )
+        # Newly inserted portal item at worker slot e3 gets stable id e5, while retaining uia_id="e3"
+        remapped = cache.set_entries(
+            77,
+            [
+                {"id": "e1", "role": "Button", "label": "Save", "bounds": [10, 10, 80, 24], "runtime_id": "1.1"},
+                {"id": "e2", "role": "Button", "label": "Cancel", "bounds": [100, 10, 80, 24], "runtime_id": "1.2"},
+                {"id": "e3", "role": "MenuItem", "label": "Portal Export CSV", "bounds": [200, 80, 120, 24], "runtime_id": "1.99"},
+                {"id": "e4", "role": "Text", "label": "Idle", "bounds": [10, 50, 80, 24], "runtime_id": "1.3"},
+                {"id": "e5", "role": "Text", "label": "Count", "bounds": [100, 50, 80, 24], "runtime_id": "1.4"},
+            ],
+            preserve_ids=True,
+        )
+        portal_entry = next(e for e in remapped if e["label"] == "Portal Export CSV")
+        self.assertEqual(portal_entry["id"], "e5")
+        self.assertEqual(portal_entry["uia_id"], "e3")
+        self.assertEqual(win_batch._uia_eid(portal_entry), "e3")
 
 
 if __name__ == "__main__":

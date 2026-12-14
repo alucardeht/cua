@@ -353,6 +353,7 @@ class CuaWindowsServer:
                     display_entries = [keep_tab] + [e for e in entries if not e.get("is_tab")]
                     total_tabs = max(len(tab_items), len(self.cache.get_all_tabs(wid)))
                     tabs_tag = f' tabs={total_tabs}(showing 1; pass tabs="all" to list)'
+            offscreen_block = ""
             if want_ax and filter_query:
                 q_low = filter_query.lower()
                 display_entries = [
@@ -360,6 +361,19 @@ class CuaWindowsServer:
                     for e in display_entries
                     if q_low in str(e.get("label") or "").lower() or q_low in str(e.get("value") or "").lower()
                 ]
+                if not display_entries and self.uia.is_supported() and hasattr(self.uia, "search_offscreen"):
+                    off_hits = self.uia.search_offscreen(wid, [bx, by, bw, bh], filter_query, max_matches=8)
+                    off_lines: list[str] = []
+                    for oh in off_hits:
+                        odir = str(oh.get("direction") or "below")
+                        orole = simplify_role(str(oh.get("role") or ""))
+                        olbl = str(oh.get("label") or oh.get("value") or "").replace("\n", " ").replace('"', "'")[:64]
+                        off_lines.append(f'  offscreen({odir}) {orole} "{olbl}"')
+                    if off_lines:
+                        offscreen_block = (
+                            f'\n--- OFFSCREEN MATCHES ({len(off_lines)}; use {{"type":"scroll_to","query":"{filter_query}"}}) ---\n'
+                            + "\n".join(off_lines)
+                        )
             header = f'wid={wid} app="{str(win_info.get("app") or "")}" title="{title_obs}"{url_tag} size={bw}x{bh} coord_space={coord_space[0]}x{coord_space[1]} ax_count={len(entries)}{tabs_tag} {img_info}{crash_tag} latency_ms={ms:.1f}'
             crash_hint = (
                 "\n--- RENDERER WARNING ---\nPage returned 0 content controls and a nearly blank/uniform frame "
@@ -373,7 +387,7 @@ class CuaWindowsServer:
                     if (display_entries or not filter_query)
                     else f'(no in-view matches for "{filter_query}")'
                 )
-                body = header + crash_hint + "\n" + ax_lines
+                body = header + crash_hint + "\n" + ax_lines + offscreen_block
             else:
                 body = header
             content.insert(0, {"type": "text", "text": body})

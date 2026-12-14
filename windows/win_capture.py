@@ -15,17 +15,37 @@ from PIL import Image, ImageDraw
 _ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 
 
+def _is_link_or_junction(path: Path, st: os.stat_result | None = None) -> bool:
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        return True
+    if os.path.islink(path):
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc):
+        try:
+            if is_junc(path):
+                return True
+        except OSError:
+            pass
+    if st is not None and os.name == "nt":
+        reparse_tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+        if reparse_tag != 0:
+            return True
+    return False
+
+
 def validate_safe_image_output_path(raw_path: str) -> Path:
     cleaned = str(raw_path or "").strip()
     if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
         raise ValueError("Image output path must not be empty or contain control characters")
-    candidate = Path(cleaned).expanduser()
+    # Make relative paths absolute without resolving symlinks or NTFS junctions so every ancestor is checked.
+    candidate = Path(os.path.abspath(str(Path(cleaned).expanduser())))
     ext = candidate.suffix.lower()
     if ext not in _ALLOWED_IMAGE_EXTENSIONS:
         raise ValueError(f"Unsupported image extension {ext!r}; only .png, .jpg, and .jpeg are allowed")
     try:
         st = os.lstat(candidate)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if _is_link_or_junction(candidate, st) or not stat.S_ISREG(st.st_mode):
             raise ValueError("Image output path must not be a symlink or special file")
     except FileNotFoundError:
         pass
@@ -33,10 +53,10 @@ def validate_safe_image_output_path(raw_path: str) -> Path:
     while str(probe) and probe != probe.parent:
         try:
             pst = os.lstat(probe)
-            if stat.S_ISLNK(pst.st_mode):
+            if _is_link_or_junction(probe, pst):
                 p_str = str(probe)
                 if p_str not in {"/tmp", "/var", "/var/tmp", "/etc"}:
-                    raise ValueError("Image output parent directory must not be a symlink")
+                    raise ValueError("Image output parent directory must not be a symlink or junction")
             elif not stat.S_ISDIR(pst.st_mode):
                 raise ValueError("Image output parent path is not a directory")
         except FileNotFoundError:
@@ -50,7 +70,7 @@ def save_image_atomic(img: Image.Image, raw_path: str, quality: int = 85) -> Pat
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         st = os.lstat(dest)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if _is_link_or_junction(dest, st) or not stat.S_ISREG(st.st_mode):
             raise ValueError("Refusing to overwrite symlink or non-regular file")
     except FileNotFoundError:
         pass

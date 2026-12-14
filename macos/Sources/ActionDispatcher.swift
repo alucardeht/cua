@@ -1002,16 +1002,28 @@ private final class BatchActionSession {
             }
             let hadTrigger = (ctx.matched != nil || (ctx.relX != nil && ctx.relY != nil))
             var sheetDetected = hasOpenFileSheet()
-            if hadTrigger {
-                var trigClicked = false
+            func waitForFileSheet(timeoutSec: Double) -> Bool {
+                let deadline = Date().addingTimeInterval(timeoutSec)
+                usleep(180_000)
+                while Date() < deadline {
+                    if hasOpenFileSheet() {
+                        return true
+                    }
+                    usleep(85_000)
+                }
+                return hasOpenFileSheet()
+            }
+            if hadTrigger && !sheetDetected {
                 if let m = ctx.matched, ctx.getMatchedActions().contains("AXPress") {
                     if let rx = ctx.relX, let ry = ctx.relY {
                         let absVis = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
                         VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: ctx.matched), effect: .leftClick)
                     }
-                    trigClicked = (AXUIElementPerformAction(m.element, "AXPress" as CFString) == .success)
+                    if AXUIElementPerformAction(m.element, "AXPress" as CFString) == .success {
+                        sheetDetected = waitForFileSheet(timeoutSec: 0.65)
+                    }
                 }
-                if !trigClicked, let rx = ctx.relX, let ry = ctx.relY {
+                if !sheetDetected, let rx = ctx.relX, let ry = ctx.relY {
                     if !acquireBatchFocus() {
                         return (false, "yielded_user_active")
                     }
@@ -1019,17 +1031,25 @@ private final class BatchActionSession {
                     VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: ctx.matched), effect: .leftClick)
                     if skyLightBackgroundClick(winInfo: winInfo, relPoint: CGPoint(x: rx, y: ry), manageFocus: false, sendPrimer: !windowPrimed) {
                         windowPrimed = true
-                        trigClicked = true
+                        sheetDetected = waitForFileSheet(timeoutSec: 0.9)
                     }
                 }
-                let sheetDeadline = Date().addingTimeInterval(2.5)
-                usleep(280_000)
-                while Date() < sheetDeadline {
-                    if hasOpenFileSheet() {
-                        sheetDetected = true
-                        break
+                if !sheetDetected, allowActivate, let rx = ctx.relX, let ry = ctx.relY {
+                    releaseBatchFocus()
+                    let absPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
+                    let fgClick = runTier4ForegroundAssist(winInfo: winInfo, acquireLocks: false) {
+                        CGWarpMouseCursorPosition(absPt)
+                        let d = postMouseEventHID(type: .leftMouseDown, button: .left, absPoint: absPt, clickState: 1)
+                        usleep(24_000)
+                        let u = postMouseEventHID(type: .leftMouseUp, button: .left, absPoint: absPt, clickState: 1)
+                        return d && u
                     }
-                    usleep(90_000)
+                    if fgClick.userActiveAborted {
+                        return (false, "yielded_user_active")
+                    }
+                    if fgClick.ok {
+                        sheetDetected = waitForFileSheet(timeoutSec: 1.5)
+                    }
                 }
                 if !sheetDetected {
                     return (false, "dialog_not_opened")

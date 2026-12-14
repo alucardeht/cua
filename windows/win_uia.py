@@ -335,6 +335,56 @@ class PersistentUIAWorker:
             return (bool(res.get("ok")), str(res.get("tier") or "uia_scroll"))
         return (False, "uia_unavailable")
 
+    def search_offscreen(
+        self,
+        window_id: int,
+        bounds: list[int],
+        query: str,
+        role: str | None = None,
+        max_matches: int = 8,
+    ) -> list[dict[str, Any]]:
+        rx, ry, rw, rh = [int(v) for v in bounds]
+        res = self.request(
+            {
+                "op": "search_offscreen",
+                "hwnd": int(window_id),
+                "root_x": rx,
+                "root_y": ry,
+                "root_w": rw,
+                "root_h": rh,
+                "query": str(query or ""),
+                "role": str(role or ""),
+                "max_matches": int(max_matches),
+            }
+        )
+        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("matches"), list):
+            return res["matches"]
+        return []
+
+    def scroll_to(
+        self,
+        window_id: int,
+        bounds: list[int],
+        query: str,
+        role: str | None = None,
+        nth: int = 0,
+    ) -> dict[str, Any]:
+        rx, ry, rw, rh = [int(v) for v in bounds]
+        res = self.request(
+            {
+                "op": "scroll_to",
+                "hwnd": int(window_id),
+                "root_x": rx,
+                "root_y": ry,
+                "root_w": rw,
+                "root_h": rh,
+                "query": str(query or ""),
+                "role": str(role or ""),
+                "nth": int(nth),
+            }
+        )
+        return res if isinstance(res, dict) else {"ok": False, "tier": "uia_unavailable"}
+
     def clear(self, window_id: int | None = None) -> None:
         if self._proc is None:
             return
