@@ -17,7 +17,7 @@ func detectUserSwitchedTab(winInfo: WinInfo, prevEntries: [AXElemEntry], prevTit
           !prevEntries.isEmpty else {
         return nil
     }
-    let nonMutatingKinds: Set<String> = ["wait_ms", "wait_text", "wait_gone", "wait_change", "capture"]
+    let nonMutatingKinds: Set<String> = ["wait_ms", "wait_text", "wait_gone", "wait_change", "capture", "annotate"]
     var firstMutating: [String: Any]? = nil
     var firstKind = ""
     for raw in actions {
@@ -146,6 +146,30 @@ func shouldRequireKeyboardIdleForAction(kind: String) -> Bool {
     return kind == "type" || kind == "set_value" || kind == "key"
 }
 
+func resolveTargetWaitBudgetMs(explicitWaitForMs: Int?, hadMutatingStep: Bool, isOptional: Bool) -> Int {
+    if let explicit = explicitWaitForMs {
+        return max(0, min(10_000, explicit))
+    }
+    if isOptional {
+        return 0
+    }
+    return hadMutatingStep ? 1500 : 0
+}
+
+func formatOverlayActionStatus(verb: String, target: String?, stepIndex: Int, totalSteps: Int) -> String {
+    let cleanTarget = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let clipped: String
+    if cleanTarget.isEmpty {
+        clipped = ""
+    } else if cleanTarget.count > 22 {
+        clipped = " " + String(cleanTarget.prefix(21)) + "…"
+    } else {
+        clipped = " " + cleanTarget
+    }
+    let suffix = totalSteps > 1 ? " (\(stepIndex + 1)/\(totalSteps))" : ""
+    return "\(verb)\(clipped)\(suffix)"
+}
+
 // MARK: - Step Target Context
 
 private struct StepTargetContext {
@@ -247,7 +271,7 @@ private final class BatchActionSession {
     let maxEdge: Int
     let stopOnError: Bool
     let agentID: String?
-    let nonMutatingKinds: Set<String> = ["wait_ms", "wait_text", "wait_gone", "wait_change", "capture"]
+    let nonMutatingKinds: Set<String> = ["wait_ms", "wait_text", "wait_gone", "wait_change", "capture", "annotate"]
 
     var coordSpace: CGSize = .zero
     var invSX: CGFloat = 1.0
@@ -258,6 +282,7 @@ private final class BatchActionSession {
     var cacheDirty = false
     var axFresh = false
     var hadCanvasDraw = false
+    var hadMutatingStep = false
 
     // Lazy per-PID coordination lock (Level 2); released before any Level 1 HID lock or long wait to keep AB-BA deadlocks impossible
     private var pidLockHandle: FileLockHandle? = nil
@@ -491,10 +516,49 @@ private final class BatchActionSession {
         )
     }
 
+    private func sleepOrWaitForFrame(sliceMs: Int, deadline: Date, lastFrameGen: inout UInt64) {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return }
+        let waitSec = min(Double(sliceMs) / 1000.0, remaining)
+        guard waitSec > 0.001 else { return }
+        if CaptureManager.shared.hasActiveStream(windowID: winInfo.windowID) {
+            let tStart = Date()
+            let res = CaptureManager.shared.waitForNewFrame(windowID: winInfo.windowID, afterGen: lastFrameGen, timeoutSec: waitSec)
+            lastFrameGen = res.gen
+            if res.changed {
+                let elapsedMs = Date().timeIntervalSince(tStart) * 1000.0
+                if elapsedMs < 25.0 {
+                    let padMs = min(25.0 - elapsedMs, max(0.0, deadline.timeIntervalSinceNow * 1000.0))
+                    if padMs > 1.0 {
+                        usleep(useconds_t(padMs * 1000.0))
+                    }
+                }
+            }
+        } else {
+            usleep(useconds_t(waitSec * 1_000_000.0))
+        }
+    }
+
+    private func overlayStatus(verb: String, ctx: StepTargetContext) -> String {
+        let label = (ctx.matched?.title.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? ctx.query
+            ?? ctx.eid
+        return formatOverlayActionStatus(verb: verb, target: label, stepIndex: ctx.stepIdx, totalSteps: actions.count)
+    }
+
     @discardableResult
     func appendStepLog(_ entry: [String: Any], stepIndex: Int) -> Bool {
         logs.append(entry)
         let stepOk = (entry["ok"] as? Bool) ?? false
+        let stepType = (entry["type"] as? String ?? "").lowercased()
+        let stepTier = (entry["tier"] as? String ?? "")
+        if stepOk && !nonMutatingKinds.contains(stepType)
+            && stepTier != "optional_not_found"
+            && stepTier != "optional_timeout"
+            && stepTier != "already_selected"
+            && stepTier != "already_in_view" {
+            hadMutatingStep = true
+        }
         if !stepOk && stopOnError {
             for rem in actions.dropFirst(stepIndex + 1) {
                 let remKind: String = (rem["click"] is String)
@@ -580,17 +644,19 @@ private final class BatchActionSession {
             let query = step["query"] as? String
             let role = step["role"] as? String
             let nth = step["nth"] as? Int ?? 0
+            let isOptional = (step["optional"] as? Bool) ?? false
+            let explicitWaitForMs = (step["wait_for_ms"] as? NSNumber)?.intValue
 
             if kind == "wait_ms" {
                 if !handleWaitMs(step: step, stepIdx: stepIdx) { break }
                 continue
             }
             if kind == "wait_text" || kind == "wait_gone" {
-                if !handleWaitTextOrGone(step: step, stepIdx: stepIdx, kind: kind, query: query, role: role) { break }
+                if !handleWaitTextOrGone(step: step, stepIdx: stepIdx, kind: kind, query: query, role: role, isOptional: isOptional) { break }
                 continue
             }
             if kind == "wait_change" {
-                if !handleWaitChange(step: step, stepIdx: stepIdx) { break }
+                if !handleWaitChange(step: step, stepIdx: stepIdx, isOptional: isOptional) { break }
                 continue
             }
 
@@ -599,7 +665,8 @@ private final class BatchActionSession {
             if !stepContinuesFG && kind != "wait_ms" {
                 releaseBatchForeground()
             }
-            if !nonMutatingKinds.contains(kind) && kind != "select_file" && !stepExplicitFG && !stepContinuesFG {
+            let needsPIDLock = !nonMutatingKinds.contains(kind) && kind != "select_file" && !stepExplicitFG && !stepContinuesFG
+            if needsPIDLock {
                 if kind == "key" {
                     let previewKey = step["value"] as? String ?? (step["key"] as? String ?? "")
                     if resolveKeySpec(previewKey) == nil {
@@ -635,8 +702,52 @@ private final class BatchActionSession {
 
             let hasTargetSelector = (eid != nil && !eid!.isEmpty) || hasQuerySelector
             let requireTarget: Set<String> = ["click", "ax_action", "select"]
-            let targetedKinds: Set<String> = ["click", "ax_action", "type", "set_value", "hover", "move", "select", "select_file"]
+            let targetedKinds: Set<String> = ["click", "ax_action", "type", "set_value", "hover", "move", "select", "select_file", "annotate"]
+            if matched == nil && hasTargetSelector && !hasExplicitCoords && (targetedKinds.contains(kind) || kind == "scroll_to") {
+                let waitBudgetMs = resolveTargetWaitBudgetMs(
+                    explicitWaitForMs: explicitWaitForMs,
+                    hadMutatingStep: hadMutatingStep,
+                    isOptional: isOptional
+                )
+                if waitBudgetMs > 0 {
+                    releaseBatchForeground()
+                    releaseBatchFocus()
+                    releasePIDLock()
+                    let waitDeadline = Date().addingTimeInterval(Double(waitBudgetMs) / 1000.0)
+                    var lastGen = CaptureManager.shared.currentFrameGen(windowID: winInfo.windowID)
+                    var pollIter = 0
+                    while Date() < waitDeadline {
+                        pollIter += 1
+                        let sliceMs = pollIter <= 3 ? 45 : (pollIter <= 8 ? 80 : 120)
+                        sleepOrWaitForFrame(sliceMs: sliceMs, deadline: waitDeadline, lastFrameGen: &lastGen)
+                        _ = walkAndCacheAX(winInfo: winInfo, preserveIDs: true)
+                        cacheDirty = false
+                        axFresh = true
+                        if let found = AXCache.shared.lookup(windowID: winInfo.windowID, id: eid, query: query, role: role, nth: nth) {
+                            matched = found
+                            break
+                        }
+                    }
+                    if matched != nil && needsPIDLock {
+                        if !ensurePIDLock() {
+                            if !appendStepLog(["type": kind, "ok": false, "tier": "pid_lock_timeout"], stepIndex: stepIdx) { break }
+                            continue
+                        }
+                    }
+                }
+            }
+
             if targetedKinds.contains(kind) && ((hasTargetSelector && matched == nil && !hasExplicitCoords) || (requireTarget.contains(kind) && matched == nil && !hasExplicitCoords)) {
+                if isOptional {
+                    var optLog: [String: Any] = ["type": kind, "ok": true, "tier": "optional_not_found"]
+                    if let qStr = query, !qStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        optLog["detail"] = "query=\(qStr.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    } else if let eStr = eid, !eStr.isEmpty {
+                        optLog["detail"] = "id=\(eStr)"
+                    }
+                    if !appendStepLog(optLog, stepIndex: stepIdx) { break }
+                    continue
+                }
                 var missLog: [String: Any] = ["type": kind, "ok": false, "tier": "target_not_found"]
                 if let qStr = query, !qStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let near = AXCache.shared.closestMatches(windowID: winInfo.windowID, query: qStr, role: role, limit: 3)
@@ -649,7 +760,7 @@ private final class BatchActionSession {
             }
 
             if kind == "scroll_to" {
-                if !handleScrollTo(step: step, stepIdx: stepIdx, query: query, role: role, matched: matched) { break }
+                if !handleScrollTo(step: step, stepIdx: stepIdx, query: query, role: role, matched: matched, isOptional: isOptional) { break }
                 continue
             }
 
@@ -673,7 +784,7 @@ private final class BatchActionSession {
             case "select_file":
                 if !handleSelectFile(&ctx) { return (logs, captures, axFresh, hadCanvasDraw) }
             case "select":
-                if !handleSelect(&ctx) { return (logs, captures, axFresh, hadCanvasDraw) }
+                if !handleSelect(&ctx, isOptional: isOptional) { return (logs, captures, axFresh, hadCanvasDraw) }
             case "hover", "move":
                 if !handleHover(&ctx) { return (logs, captures, axFresh, hadCanvasDraw) }
             case "click", "ax_action":
@@ -683,9 +794,11 @@ private final class BatchActionSession {
             case "scroll":
                 if !handleScroll(&ctx) { return (logs, captures, axFresh, hadCanvasDraw) }
             case "drag", "stroke", "path":
-                if !handleDragOrStroke(step: step, stepIdx: stepIdx, kind: kind) { return (logs, captures, axFresh, hadCanvasDraw) }
+                if !handleDragOrStroke(step: step, stepIdx: stepIdx, kind: kind, isOptional: isOptional) { return (logs, captures, axFresh, hadCanvasDraw) }
             case "capture":
                 if !handleCapture(step: step, stepIdx: stepIdx) { return (logs, captures, axFresh, hadCanvasDraw) }
+            case "annotate":
+                if !handleAnnotate(&ctx) { return (logs, captures, axFresh, hadCanvasDraw) }
             default:
                 if !appendStepLog(["type": kind, "ok": false, "error": "unsupported action", "tier": "unsupported"], stepIndex: stepIdx) {
                     return (logs, captures, axFresh, hadCanvasDraw)
@@ -714,7 +827,7 @@ private final class BatchActionSession {
         return appendStepLog(["type": "wait_ms", "ms": ms, "ok": true, "tier": "timer"], stepIndex: stepIdx)
     }
 
-    private func handleWaitTextOrGone(step: [String: Any], stepIdx: Int, kind: String, query: String?, role: String?) -> Bool {
+    private func handleWaitTextOrGone(step: [String: Any], stepIdx: Int, kind: String, query: String?, role: String?, isOptional: Bool = false) -> Bool {
         releaseBatchForeground()
         releaseBatchFocus()
         releasePIDLock()
@@ -726,6 +839,7 @@ private final class BatchActionSession {
         let timeoutMs = max(100, min(8000, rawTimeout))
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         let wantGone = (kind == "wait_gone")
+        var lastGen = CaptureManager.shared.currentFrameGen(windowID: winInfo.windowID)
         var satisfied = false
         var pollIter = 0
         while true {
@@ -737,15 +851,18 @@ private final class BatchActionSession {
             }
             if Date() >= deadline { break }
             pollIter += 1
-            let pollSleepUs: useconds_t = pollIter <= 3 ? (wantGone ? 60_000 : 50_000) : (pollIter <= 8 ? 110_000 : 180_000)
-            usleep(pollSleepUs)
+            let sliceMs = pollIter <= 3 ? (wantGone ? 60 : 50) : (pollIter <= 8 ? 110 : 180)
+            sleepOrWaitForFrame(sliceMs: sliceMs, deadline: deadline, lastFrameGen: &lastGen)
         }
         cacheDirty = false
         axFresh = true
+        if !satisfied && isOptional {
+            return appendStepLog(["type": kind, "query": targetQ, "ok": true, "tier": "optional_timeout"], stepIndex: stepIdx)
+        }
         return appendStepLog(["type": kind, "query": targetQ, "ok": satisfied, "tier": "ax_poll"], stepIndex: stepIdx)
     }
 
-    private func handleWaitChange(step: [String: Any], stepIdx: Int) -> Bool {
+    private func handleWaitChange(step: [String: Any], stepIdx: Int, isOptional: Bool = false) -> Bool {
         releaseBatchForeground()
         releaseBatchFocus()
         releasePIDLock()
@@ -758,12 +875,13 @@ private final class BatchActionSession {
         }
         let baseSig = axSnapshotSignature(baseEntries)
         let baseTitle = AXCache.shared.getLastWalkedTitle(windowID: winInfo.windowID) ?? winInfo.title
+        var lastGen = CaptureManager.shared.currentFrameGen(windowID: winInfo.windowID)
         var changed = false
         var pollIter = 0
         while true {
             pollIter += 1
-            let pollSleepUs: useconds_t = pollIter <= 3 ? 60_000 : (pollIter <= 8 ? 110_000 : 180_000)
-            usleep(pollSleepUs)
+            let sliceMs = pollIter <= 3 ? 60 : (pollIter <= 8 ? 110 : 180)
+            sleepOrWaitForFrame(sliceMs: sliceMs, deadline: deadline, lastFrameGen: &lastGen)
             let curEntries = walkAndCacheAX(winInfo: winInfo, preserveIDs: true)
             let curTitle = AXCache.shared.getLastWalkedTitle(windowID: winInfo.windowID) ?? winInfo.title
             if curTitle != baseTitle || axSnapshotSignature(curEntries) != baseSig {
@@ -774,6 +892,9 @@ private final class BatchActionSession {
         }
         cacheDirty = false
         axFresh = true
+        if !changed && isOptional {
+            return appendStepLog(["type": "wait_change", "ok": true, "tier": "optional_timeout"], stepIndex: stepIdx)
+        }
         return appendStepLog(["type": "wait_change", "ok": changed, "tier": "ax_poll"], stepIndex: stepIdx)
     }
 
@@ -826,7 +947,7 @@ private final class BatchActionSession {
         return appendStepLog(["type": "key", "key": keySpec, "ok": ok, "tier": tier], stepIndex: stepIdx)
     }
 
-    private func handleScrollTo(step: [String: Any], stepIdx: Int, query: String?, role: String?, matched: AXElemEntry?) -> Bool {
+    private func handleScrollTo(step: [String: Any], stepIdx: Int, query: String?, role: String?, matched: AXElemEntry?, isOptional: Bool = false) -> Bool {
         let targetQ = (query ?? (step["text"] as? String) ?? (step["value"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if targetQ.isEmpty && matched == nil {
             return appendStepLog(["type": "scroll_to", "ok": false, "tier": "missing_query"], stepIndex: stepIdx)
@@ -867,6 +988,9 @@ private final class BatchActionSession {
         }
         let offHits = searchOffscreenAX(winInfo: winInfo, query: targetQ, role: role, maxMatches: 6)
         guard let targetHit = offHits.first else {
+            if isOptional {
+                return appendStepLog(["type": "scroll_to", "ok": true, "tier": "optional_not_found", "detail": "query=\(targetQ)"], stepIndex: stepIdx)
+            }
             var missLog: [String: Any] = ["type": "scroll_to", "ok": false, "tier": "target_not_found"]
             let near = AXCache.shared.closestMatches(windowID: winInfo.windowID, query: targetQ, role: role, limit: 3)
             if !near.isEmpty {
@@ -971,6 +1095,21 @@ private final class BatchActionSession {
         return false
     }
 
+    private func focusedTextInputElement() -> AXUIElement? {
+        let sysWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sysWide, 0.15)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let ref = focusedRef,
+              CFGetTypeID(ref) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let el = unsafeBitCast(ref, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(el, 0.15)
+        let r = copyAXString(el, kAXRoleAttribute)
+        return (r == "AXTextField" || r == "AXComboBox") ? el : nil
+    }
+
     private func handleSelectFile(_ ctx: inout StepTargetContext) -> Bool {
         axFresh = false
         let rawPath = ((ctx.step["path"] as? String) ?? (ctx.step["value"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1017,7 +1156,7 @@ private final class BatchActionSession {
                 if let m = ctx.matched, ctx.getMatchedActions().contains("AXPress") {
                     if let rx = ctx.relX, let ry = ctx.relY {
                         let absVis = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
-                        VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: ctx.matched), effect: .leftClick)
+                        VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: ctx.matched), effect: .leftClick, statusLabel: overlayStatus(verb: "Upload", ctx: ctx))
                     }
                     if AXUIElementPerformAction(m.element, "AXPress" as CFString) == .success {
                         sheetDetected = waitForFileSheet(timeoutSec: 0.65)
@@ -1028,7 +1167,7 @@ private final class BatchActionSession {
                         return (false, "yielded_user_active")
                     }
                     let absVis = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
-                    VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: ctx.matched), effect: .leftClick)
+                    VirtualCursorOverlay.shared.moveAndPerform(to: absVis, winInfo: winInfo, targetRect: absRect(for: ctx.matched), effect: .leftClick, statusLabel: overlayStatus(verb: "Upload", ctx: ctx))
                     if skyLightBackgroundClick(winInfo: winInfo, relPoint: CGPoint(x: rx, y: ry), manageFocus: false, sendPrimer: !windowPrimed) {
                         windowPrimed = true
                         sheetDetected = waitForFileSheet(timeoutSec: 0.9)
@@ -1059,22 +1198,63 @@ private final class BatchActionSession {
             releaseBatchFocus()
             var dialogClosedAfter = !sheetDetected
             let res = runTier4ForegroundAssist(winInfo: winInfo, acquireLocks: false) {
+                let preFocusField = focusedTextInputElement()
                 guard postKeyChordBackground(winInfo: winInfo, spec: "cmd+shift+g", globalHID: true, manageFocus: false) else {
                     return false
                 }
-                usleep(320_000)
+                // Adaptive poll for the Go-to-Folder text field appearing instead of a blind 320ms sleep
+                var goToField: AXUIElement? = nil
+                let goOpenDeadline = Date().addingTimeInterval(0.32)
+                usleep(45_000)
+                while Date() < goOpenDeadline {
+                    if let fld = focusedTextInputElement(),
+                       preFocusField == nil || !CFEqual(fld, preFocusField!) {
+                        goToField = fld
+                        break
+                    }
+                    usleep(20_000)
+                }
+                if goToField != nil {
+                    usleep(20_000)
+                }
                 _ = postKeyChordBackground(winInfo: winInfo, spec: "cmd+a", globalHID: true, manageFocus: false)
-                usleep(40_000)
+                usleep(22_000)
                 _ = postKeyChordBackground(winInfo: winInfo, spec: "delete", globalHID: true, manageFocus: false)
-                usleep(40_000)
+                usleep(22_000)
                 guard postUnicodeTextBackground(pid: winInfo.pid, windowID: winInfo.windowID, text: absPath, globalHID: true, chunkUnits: 16, interChunkUs: 3_000) else {
                     return false
                 }
-                usleep(180_000)
+                let baseName = URL(fileURLWithPath: absPath).lastPathComponent
+                if let fld = goToField ?? focusedTextInputElement() {
+                    let typeDeadline = Date().addingTimeInterval(0.18)
+                    while Date() < typeDeadline {
+                        let curTxt = copyAXString(fld, kAXValueAttribute)
+                        if !baseName.isEmpty && curTxt.contains(baseName) {
+                            break
+                        }
+                        usleep(18_000)
+                    }
+                    usleep(25_000)
+                } else {
+                    usleep(120_000)
+                }
                 guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
                     return false
                 }
-                usleep(480_000)
+                // Adaptive poll for Go-to-Folder sheet dismissing and file selection settling
+                if goToField != nil {
+                    usleep(90_000)
+                    let navDeadline = Date().addingTimeInterval(0.42)
+                    while Date() < navDeadline {
+                        if focusedTextInputElement() == nil {
+                            usleep(60_000)
+                            break
+                        }
+                        usleep(25_000)
+                    }
+                } else {
+                    usleep(380_000)
+                }
                 guard postKeyChordBackground(winInfo: winInfo, spec: "return", globalHID: true, manageFocus: false) else {
                     return false
                 }
@@ -1123,7 +1303,7 @@ private final class BatchActionSession {
         return appendStepLog(["type": "select_file", "path": absPath, "ok": sfOutcome.ok, "tier": sfOutcome.tier], stepIndex: ctx.stepIdx)
     }
 
-    private func handleSelect(_ ctx: inout StepTargetContext) -> Bool {
+    private func handleSelect(_ ctx: inout StepTargetContext, isOptional: Bool = false) -> Bool {
         let optionQ = ((ctx.step["option"] as? String) ?? (ctx.step["value"] as? String) ?? (ctx.step["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if optionQ.isEmpty {
             return appendStepLog(["type": "select", "ok": false, "tier": "missing_option"], stepIndex: ctx.stepIdx)
@@ -1151,7 +1331,7 @@ private final class BatchActionSession {
         }
         if let rx = ctx.relX, let ry = ctx.relY {
             let absVisPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
-            VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: targetBoxCG, effect: .leftClick)
+            VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: targetBoxCG, effect: .leftClick, statusLabel: overlayStatus(verb: "Select", ctx: ctx))
         }
 
         let isNativeSelect = ctx.matched.map { isNativeHTMLSelectControl($0) } ?? false
@@ -1225,6 +1405,9 @@ private final class BatchActionSession {
             releaseSamePidMicroLeaseIfNeeded()
             cacheDirty = true
             axFresh = false
+            if isOptional {
+                return appendStepLog(["type": "select", "option": optionQ, "ok": true, "tier": "optional_not_found"], stepIndex: ctx.stepIdx)
+            }
             return appendStepLog(["type": "select", "option": optionQ, "ok": false, "tier": "option_not_found"], stepIndex: ctx.stepIdx)
         }
 
@@ -1321,7 +1504,7 @@ private final class BatchActionSession {
         let rx = ctx.relX ?? Double(winInfo.bounds.width * 0.5)
         let ry = ctx.relY ?? Double(winInfo.bounds.height * 0.5)
         let absPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
-        VirtualCursorOverlay.shared.moveAndPerform(to: absPt, winInfo: winInfo, targetRect: absRect(for: ctx.matched), effect: .move)
+        VirtualCursorOverlay.shared.moveAndPerform(to: absPt, winInfo: winInfo, targetRect: absRect(for: ctx.matched), effect: .move, statusLabel: overlayStatus(verb: "Hover", ctx: ctx))
         if explicitFG && allowActivate {
             releaseBatchFocus()
             releasePIDLock()
@@ -1350,12 +1533,13 @@ private final class BatchActionSession {
         var tier = "none"
         var cursorShown = false
 
+        let clickStatusLabel = overlayStatus(verb: doubleClick ? "Double-click" : (buttonStr == "right" ? "Right-click" : "Click"), ctx: ctx)
         func showClickCursor(rxOpt: Double?, ryOpt: Double?, targetRect: CGRect?) {
             guard !cursorShown, let rx = rxOpt, let ry = ryOpt else { return }
             cursorShown = true
             let absVisPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
             let clickEff: CursorActionEffect = (buttonStr == "right") ? .rightClick : (doubleClick ? .doubleClick : .leftClick)
-            VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: targetRect, effect: clickEff)
+            VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: targetRect, effect: clickEff, statusLabel: clickStatusLabel)
         }
 
         if ctx.kind == "click", !explicitFG, !hasModifiers, buttonStr == "left", !doubleClick, let m = ctx.matched, m.isTab {
@@ -1591,10 +1775,11 @@ private final class BatchActionSession {
             }
         }
 
+        let typeStatusLabel = overlayStatus(verb: "Type", ctx: ctx)
         if explicitFG && allowActivate {
             if let rx = ctx.relX, let ry = ctx.relY {
                 let absVisPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
-                VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: typeTargetBox, effect: .leftClick, fastInBatch: true)
+                VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: typeTargetBox, effect: .leftClick, fastInBatch: true, statusLabel: typeStatusLabel)
             }
             let holdAfter = shouldHoldForegroundAfterStep(actions: actions, currentIndex: ctx.stepIdx, allowActivate: allowActivate)
             let fgRx = ctx.relX
@@ -1655,7 +1840,7 @@ private final class BatchActionSession {
                 }
                 if ok, let rx = ctx.relX, let ry = ctx.relY {
                     let absVisPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
-                    VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: typeTargetBox, effect: .leftClick, fastInBatch: true)
+                    VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: typeTargetBox, effect: .leftClick, fastInBatch: true, statusLabel: typeStatusLabel)
                 }
                 if ok && submit {
                     usleep(40_000)
@@ -1678,7 +1863,7 @@ private final class BatchActionSession {
                 if let rx = ctx.relX, let ry = ctx.relY {
                     let absVisPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
                     let fastType = (ctx.nextKind == "type" || ctx.nextKind == "set_value") || (ctx.stepIdx > 0)
-                    VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: typeTargetBox, effect: .leftClick, fastInBatch: fastType)
+                    VirtualCursorOverlay.shared.moveAndPerform(to: absVisPt, winInfo: winInfo, targetRect: typeTargetBox, effect: .leftClick, fastInBatch: fastType, statusLabel: typeStatusLabel)
                 }
 
                 let matchedElem = ctx.matched
@@ -2110,7 +2295,7 @@ private final class BatchActionSession {
         return appendStepLog(["type": "scroll", "delta": dy, "dx": dx, "ok": ok, "tier": tier], stepIndex: ctx.stepIdx)
     }
 
-    private func handleDragOrStroke(step: [String: Any], stepIdx: Int, kind: String) -> Bool {
+    private func handleDragOrStroke(step: [String: Any], stepIdx: Int, kind: String, isOptional: Bool = false) -> Bool {
         func resolveDragEndpoint(prefix: String) -> (pt: CGPoint?, missing: Bool, usedSelector: Bool) {
             let dEid = (step["\(prefix)id"] as? String) ?? (step["\(prefix)element"] as? String)
             let dQuery = step["\(prefix)query"] as? String
@@ -2159,6 +2344,9 @@ private final class BatchActionSession {
             let startRes = resolveDragEndpoint(prefix: "from_")
             let endRes = resolveDragEndpoint(prefix: "to_")
             guard !startRes.missing, !endRes.missing, let fromRel = startRes.pt, let toRel = endRes.pt else {
+                if isOptional {
+                    return appendStepLog(["type": kind, "ok": true, "tier": "optional_not_found"], stepIndex: stepIdx)
+                }
                 var dragMiss: [String: Any] = ["type": kind, "ok": false, "tier": "target_not_found"]
                 let missQ = startRes.missing ? (step["from_query"] as? String) : (step["to_query"] as? String)
                 if let qStr = missQ, !qStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2335,6 +2523,38 @@ private final class BatchActionSession {
             return appendStepLog(["type": "capture", "ok": true, "tier": srcKind], stepIndex: stepIdx)
         }
         return appendStepLog(["type": "capture", "ok": false, "tier": "capture_failed"], stepIndex: stepIdx)
+    }
+
+    private func handleAnnotate(_ ctx: inout StepTargetContext) -> Bool {
+        let rawLabel = ((ctx.step["label"] as? String)
+            ?? (ctx.step["text"] as? String)
+            ?? (ctx.step["value"] as? String)
+            ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLabel = !rawLabel.isEmpty
+            ? rawLabel
+            : (ctx.matched?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        let hasPoint = (ctx.relX != nil && ctx.relY != nil)
+        if effectiveLabel.isEmpty && !hasPoint {
+            return appendStepLog(["type": "annotate", "ok": false, "tier": "missing_label"], stepIndex: ctx.stepIdx)
+        }
+        let rx = ctx.relX ?? Double(winInfo.bounds.width * 0.5)
+        let ry = ctx.relY ?? Double(min(110.0, winInfo.bounds.height * 0.20))
+        let absPt = CGPoint(x: winInfo.bounds.origin.x + CGFloat(rx), y: winInfo.bounds.origin.y + CGFloat(ry))
+        let targetBox = ctx.liveMatchedAbsRect ?? absRect(for: ctx.matched)
+        let durationMs = max(300, min(10_000, (ctx.step["ms"] as? NSNumber)?.intValue ?? 2500))
+        VirtualCursorOverlay.shared.showAnnotation(
+            at: absPt,
+            targetRect: targetBox,
+            label: effectiveLabel,
+            winInfo: winInfo,
+            durationMs: durationMs
+        )
+        let sxOut = winInfo.bounds.width > 0 ? (coordSpace.width / winInfo.bounds.width) : 1.0
+        let syOut = winInfo.bounds.height > 0 ? (coordSpace.height / winInfo.bounds.height) : 1.0
+        let cx = Int((CGFloat(rx) * sxOut).rounded())
+        let cy = Int((CGFloat(ry) * syOut).rounded())
+        let detail = effectiveLabel.isEmpty ? "@\(cx),\(cy) \(durationMs)ms" : "\"\(String(effectiveLabel.prefix(36)))\" @\(cx),\(cy) \(durationMs)ms"
+        return appendStepLog(["type": "annotate", "ok": true, "tier": "overlay_annotate", "detail": detail], stepIndex: ctx.stepIdx)
     }
 }
 

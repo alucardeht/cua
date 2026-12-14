@@ -292,6 +292,37 @@ class LiveMacOSMcpIntegrationTests(unittest.TestCase):
             self.assertIn("tier=target_not_found", neg_text)
             self.assertIn("tier=skipped_after_failure", neg_text)
 
+            # Optional missing target + optional wait_text timeout + overlay annotate must succeed without aborting batch
+            opt_ann = self._rpc(proc, 801, "tools/call", {
+                "name": "cua_act",
+                "arguments": {
+                    "window_id": wid,
+                    "actions": [
+                        {"type": "click", "query": "__CUA_OptionalMissing__", "optional": True},
+                        {"type": "wait_text", "query": "__CUA_OptionalAbsent__", "ms": 120, "optional": True},
+                        {"type": "annotate", "x": 120, "y": 120, "label": "Regression check", "ms": 400},
+                    ],
+                    "observe_after": False,
+                    "image": "never",
+                },
+            })
+            opt_txt = opt_ann["result"]["content"][0]["text"]
+            self.assertIn("any_failed=false", opt_txt, opt_txt)
+            self.assertIn("tier=optional_not_found", opt_txt, opt_txt)
+            self.assertIn("tier=optional_timeout", opt_txt, opt_txt)
+            self.assertIn("tier=overlay_annotate", opt_txt, opt_txt)
+            self.assertNotIn("skipped_after_failure", opt_txt, opt_txt)
+
+            # Default inline cua_observe caps max_edge at 1024px when max_edge and save_path are omitted
+            obs_def = self._rpc(proc, 802, "tools/call", {
+                "name": "cua_observe",
+                "arguments": {"window_id": wid, "image": True, "ax": False},
+            })
+            def_content = obs_def["result"]["content"]
+            self.assertGreaterEqual(len(def_content), 2, def_content)
+            with Image.open(io.BytesIO(base64.b64decode(def_content[1]["data"]))) as im_def:
+                self.assertLessEqual(max(im_def.size), 1024)
+
             # Unknown key must fail immediately with tier=unknown_key without foreground assist
             bad_key = self._rpc(proc, 9, "tools/call", {
                 "name": "cua_act",

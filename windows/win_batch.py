@@ -79,7 +79,7 @@ def _detect_user_switched_tab(
         return None
     if not prev_title or not prev_title.strip() or not prev_entries:
         return None
-    non_mutating = {"wait_ms", "wait_text", "wait_gone", "wait_change", "capture"}
+    non_mutating = {"wait_ms", "wait_text", "wait_gone", "wait_change", "capture", "annotate"}
     first_step: dict[str, Any] | None = None
     first_kind = ""
     for raw in actions:
@@ -321,7 +321,7 @@ def execute_batch(
 ) -> tuple[list[dict[str, Any]], list[tuple[Image.Image, str]], bool]:
     wid = int(win_info["window_id"])
     pid = int(win_info.get("pid") or 0)
-    non_mutating_kinds = {"wait_ms", "wait_text", "wait_gone", "wait_change", "capture"}
+    non_mutating_kinds = {"wait_ms", "wait_text", "wait_gone", "wait_change", "capture", "annotate"}
     first_mutating_kind: str | None = None
     for raw in actions:
         if not isinstance(raw, dict):
@@ -401,10 +401,32 @@ def should_hold_foreground_after_step(actions: list[dict[str, Any]], current_ind
     return False
 
 
+def resolve_target_wait_budget_ms(
+    explicit_wait_for_ms: int | None, had_mutating_step: bool, is_optional: bool
+) -> int:
+    if explicit_wait_for_ms is not None:
+        return max(0, min(10_000, int(explicit_wait_for_ms)))
+    if is_optional:
+        return 0
+    return 1500 if had_mutating_step else 0
+
+
+def format_overlay_action_status(verb: str, target: str | None, step_index: int, total_steps: int) -> str:
+    clean = str(target or "").strip()
+    if not clean:
+        clipped = ""
+    elif len(clean) > 22:
+        clipped = " " + clean[:21] + "…"
+    else:
+        clipped = " " + clean
+    suffix = f" ({step_index + 1}/{total_steps})" if total_steps > 1 else ""
+    return f"{verb}{clipped}{suffix}"
+
+
 class _WinBatchSession:
     """Cohesive per-batch execution state and focused per-action handlers for Windows CUA."""
 
-    _NON_MUTATING_KINDS = {"wait_ms", "wait_text", "wait_gone", "wait_change", "capture"}
+    _NON_MUTATING_KINDS = {"wait_ms", "wait_text", "wait_gone", "wait_change", "capture", "annotate"}
 
     def __init__(
         self,
@@ -442,6 +464,7 @@ class _WinBatchSession:
         self.captures: list[tuple[Image.Image, str]] = []
         self.cache_dirty = False
         self.ax_fresh = False
+        self.had_mutating_step = False
         self.batch_fg: dict[str, Any] = {
             "active": False,
             "hid_lock": None,
@@ -581,7 +604,9 @@ class _WinBatchSession:
             self.release_batch_fg(restore_focus_and_cursor=True)
         return (ok_res, False, False)
 
-    def notify_overlay(self, rx_val: int | None, ry_val: int | None, click: bool) -> None:
+    def notify_overlay(
+        self, rx_val: int | None, ry_val: int | None, click: bool, status_text: str | None = None
+    ) -> None:
         if self.overlay is not None and rx_val is not None and ry_val is not None:
             try:
                 self.overlay.move_and_pulse(
@@ -590,9 +615,19 @@ class _WinBatchSession:
                     click=click,
                     window_id=self.wid,
                     bounds=self.bounds,
+                    status_text=status_text,
                 )
             except TypeError:
-                self.overlay.move_and_pulse(self.root_x + int(rx_val), self.root_y + int(ry_val), click=click)
+                try:
+                    self.overlay.move_and_pulse(
+                        self.root_x + int(rx_val),
+                        self.root_y + int(ry_val),
+                        click=click,
+                        window_id=self.wid,
+                        bounds=self.bounds,
+                    )
+                except TypeError:
+                    self.overlay.move_and_pulse(self.root_x + int(rx_val), self.root_y + int(ry_val), click=click)
 
     def refresh_live_bounds(
         self, m: dict[str, Any] | None, cur_rx: int | None, cur_ry: int | None
@@ -608,7 +643,16 @@ class _WinBatchSession:
 
     def record(self, entry: dict[str, Any], step_idx: int) -> bool:
         self.logs.append(entry)
-        if not bool(entry.get("ok")) and self.stop_on_error:
+        step_ok = bool(entry.get("ok"))
+        step_type = str(entry.get("type") or "").strip().lower()
+        step_tier = str(entry.get("tier") or "")
+        if (
+            step_ok
+            and step_type not in self._NON_MUTATING_KINDS
+            and step_tier not in {"optional_not_found", "optional_timeout", "already_selected", "already_in_view"}
+        ):
+            self.had_mutating_step = True
+        if not step_ok and self.stop_on_error:
             for rem in self.actions[step_idx + 1 :]:
                 if isinstance(rem, dict) and isinstance(rem.get("click"), str):
                     rem_kind = "click"
@@ -658,17 +702,19 @@ class _WinBatchSession:
             query = step.get("query")
             role = step.get("role")
             nth = int(step.get("nth") or 0)
+            is_optional = bool(step.get("optional", False))
+            explicit_wait_for_ms = int(step["wait_for_ms"]) if step.get("wait_for_ms") is not None else None
 
             if kind == "wait_ms":
                 if not self._handle_wait_ms(step, step_idx):
                     break
                 continue
             if kind in {"wait_text", "wait_gone"}:
-                if not self._handle_wait_text_or_gone(step, step_idx, kind, query, role):
+                if not self._handle_wait_text_or_gone(step, step_idx, kind, query, role, is_optional=is_optional):
                     break
                 continue
             if kind == "wait_change":
-                if not self._handle_wait_change(step, step_idx):
+                if not self._handle_wait_change(step, step_idx, is_optional=is_optional):
                     break
                 continue
 
@@ -680,7 +726,13 @@ class _WinBatchSession:
             )
             if not step_continues_fg and kind != "wait_ms":
                 self.release_batch_fg()
-            if kind not in self._NON_MUTATING_KINDS and kind != "select_file" and not step_explicit_fg and not step_continues_fg:
+            needs_pid_lock = (
+                kind not in self._NON_MUTATING_KINDS
+                and kind != "select_file"
+                and not step_explicit_fg
+                and not step_continues_fg
+            )
+            if needs_pid_lock:
                 if kind == "key":
                     key_spec_pre = str(step.get("value") or step.get("key") or "")
                     key_ok_pre, key_err_pre = _validate_windows_key_spec(self.server.cua, key_spec_pre)
@@ -712,6 +764,40 @@ class _WinBatchSession:
                 role=str(role) if role is not None else None,
                 nth=nth,
             )
+            has_explicit_coords = step.get("x") is not None and step.get("y") is not None
+            has_selector = (eid is not None and str(eid).strip() != "") or (query is not None and str(query).strip() != "")
+            targeted_kinds = {"click", "ax_action", "type", "set_value", "hover", "move", "select", "select_file", "annotate"}
+            if matched is None and has_selector and not has_explicit_coords and (kind in targeted_kinds or kind == "scroll_to"):
+                wait_budget_ms = resolve_target_wait_budget_ms(explicit_wait_for_ms, self.had_mutating_step, is_optional)
+                if wait_budget_ms > 0:
+                    self.release_batch_fg()
+                    self.release_pid_lock()
+                    wait_deadline = time.monotonic() + (wait_budget_ms / 1000.0)
+                    poll_iter = 0
+                    while time.monotonic() < wait_deadline:
+                        poll_iter += 1
+                        slice_s = 0.045 if poll_iter <= 3 else (0.080 if poll_iter <= 8 else 0.120)
+                        rem_s = wait_deadline - time.monotonic()
+                        if rem_s > 0.001:
+                            time.sleep(min(slice_s, rem_s))
+                        self.server._walk_and_cache(self.win_info, preserve_ids=True)
+                        self.cache_dirty = False
+                        self.ax_fresh = True
+                        matched = self.server.cache.lookup(
+                            self.wid,
+                            eid=str(eid) if eid is not None else None,
+                            query=str(query) if query is not None else None,
+                            role=str(role) if role is not None else None,
+                            nth=nth,
+                        )
+                        if matched is not None:
+                            break
+                    if matched is not None and needs_pid_lock:
+                        if not self.ensure_pid_lock():
+                            if not self.record({"type": kind or "?", "ok": False, "tier": "pid_lock_timeout"}, step_idx):
+                                break
+                            continue
+
             rx = int(round(float(step["x"]) * self.inv_sx)) if step.get("x") is not None else None
             ry = int(round(float(step["y"]) * self.inv_sy)) if step.get("y") is not None else None
             if (rx is None or ry is None) and matched is not None:
@@ -719,12 +805,19 @@ class _WinBatchSession:
                 if self.cache_dirty:
                     rx, ry = self.refresh_live_bounds(matched, rx, ry)
 
-            has_explicit_coords = step.get("x") is not None and step.get("y") is not None
-            has_selector = (eid is not None and str(eid).strip() != "") or (query is not None and str(query).strip() != "")
-            if kind in {"click", "ax_action", "type", "set_value", "hover", "move", "select", "select_file"} and (
+            if kind in targeted_kinds and (
                 (has_selector and matched is None and not has_explicit_coords)
                 or (kind in {"click", "ax_action", "select"} and matched is None and not has_explicit_coords)
             ):
+                if is_optional:
+                    opt_log: dict[str, Any] = {"type": kind, "ok": True, "tier": "optional_not_found"}
+                    if query and str(query).strip():
+                        opt_log["detail"] = f"query={str(query).strip()}"
+                    elif eid and str(eid).strip():
+                        opt_log["detail"] = f"id={str(eid).strip()}"
+                    if not self.record(opt_log, step_idx):
+                        break
+                    continue
                 miss_log: dict[str, Any] = {"type": kind, "ok": False, "tier": "target_not_found"}
                 if query and str(query).strip() and hasattr(self.server.cache, "closest_matches"):
                     near = self.server.cache.closest_matches(
@@ -737,13 +830,13 @@ class _WinBatchSession:
                 continue
 
             if kind == "scroll_to":
-                if not self._handle_scroll_to(step, step_idx, eid, query, role, nth, matched):
+                if not self._handle_scroll_to(step, step_idx, eid, query, role, nth, matched, is_optional=is_optional):
                     break
             elif kind == "select_file":
                 if not self._handle_select_file(step, step_idx, matched, rx, ry):
                     break
             elif kind == "select":
-                if not self._handle_select(step, step_idx, matched, rx, ry):
+                if not self._handle_select(step, step_idx, matched, rx, ry, is_optional=is_optional):
                     break
             elif kind in {"hover", "move"}:
                 if not self._handle_hover(step, step_idx, kind, rx, ry):
@@ -758,10 +851,13 @@ class _WinBatchSession:
                 if not self._handle_scroll(step, step_idx, matched, rx, ry):
                     break
             elif kind in {"drag", "stroke", "path"}:
-                if not self._handle_drag_or_stroke(step, step_idx, kind):
+                if not self._handle_drag_or_stroke(step, step_idx, kind, is_optional=is_optional):
                     break
             elif kind == "capture":
                 if not self._handle_capture(step, step_idx):
+                    break
+            elif kind == "annotate":
+                if not self._handle_annotate(step, step_idx, matched, rx, ry):
                     break
             else:
                 if not self.record({"type": kind or "?", "ok": False, "error": "unsupported action", "tier": "unsupported"}, step_idx):
@@ -782,7 +878,7 @@ class _WinBatchSession:
         return self.record({"type": "wait_ms", "ms": ms, "ok": True, "tier": "timer"}, step_idx)
 
     def _handle_wait_text_or_gone(
-        self, step: dict[str, Any], step_idx: int, kind: str, query: Any, role: Any
+        self, step: dict[str, Any], step_idx: int, kind: str, query: Any, role: Any, is_optional: bool = False
     ) -> bool:
         self.release_batch_fg()
         self.release_pid_lock()
@@ -806,9 +902,11 @@ class _WinBatchSession:
             time.sleep(0.08 if poll_iter <= 3 else (0.14 if poll_iter <= 8 else 0.22))
         self.cache_dirty = False
         self.ax_fresh = True
+        if not satisfied and is_optional:
+            return self.record({"type": kind, "query": target_q, "ok": True, "tier": "optional_timeout"}, step_idx)
         return self.record({"type": kind, "query": target_q, "ok": satisfied, "tier": "uia_poll"}, step_idx)
 
-    def _handle_wait_change(self, step: dict[str, Any], step_idx: int) -> bool:
+    def _handle_wait_change(self, step: dict[str, Any], step_idx: int, is_optional: bool = False) -> bool:
         self.release_batch_fg()
         self.release_pid_lock()
         raw_t = step.get("timeout_ms") if step.get("timeout_ms") is not None else step.get("ms")
@@ -832,6 +930,8 @@ class _WinBatchSession:
             time.sleep(0.08 if poll_iter <= 3 else (0.14 if poll_iter <= 8 else 0.22))
         self.cache_dirty = False
         self.ax_fresh = True
+        if not changed and is_optional:
+            return self.record({"type": "wait_change", "ok": True, "tier": "optional_timeout"}, step_idx)
         return self.record({"type": "wait_change", "ok": changed, "tier": "uia_poll"}, step_idx)
 
     def _handle_key(self, step: dict[str, Any], step_idx: int, next_kind: str) -> bool:
@@ -890,6 +990,7 @@ class _WinBatchSession:
         role: Any,
         nth: int,
         matched: dict[str, Any] | None,
+        is_optional: bool = False,
     ) -> bool:
         target_q = str(query or step.get("text") or step.get("value") or "").strip()
         if not target_q and matched is None:
@@ -986,6 +1087,11 @@ class _WinBatchSession:
                     {"type": "scroll_to", "ok": False, "tier": "scroll_to_no_move", "detail": f"still {off_dir}"},
                     step_idx,
                 )
+        if is_optional:
+            return self.record(
+                {"type": "scroll_to", "ok": True, "tier": "optional_not_found", "detail": f"query={target_q}" if target_q else ""},
+                step_idx,
+            )
         miss_log: dict[str, Any] = {"type": "scroll_to", "ok": False, "tier": "target_not_found"}
         if target_q and hasattr(self.server.cache, "closest_matches"):
             near = self.server.cache.closest_matches(
@@ -1074,6 +1180,7 @@ class _WinBatchSession:
         matched: dict[str, Any] | None,
         rx: int | None,
         ry: int | None,
+        is_optional: bool = False,
     ) -> bool:
         option_q = str(step.get("option") or step.get("value") or step.get("text") or "").strip()
         if not option_q:
@@ -1153,6 +1260,8 @@ class _WinBatchSession:
             self.focus_guard.restore_if_stolen(prev_fg, start_pos, self.wid, self.pid, self.server.cua)
             self.cache_dirty = True
             self.ax_fresh = False
+            if is_optional:
+                return self.record({"type": "select", "option": option_q, "ok": True, "tier": "optional_not_found"}, step_idx)
             return self.record({"type": "select", "option": option_q, "ok": False, "tier": "option_not_found"}, step_idx)
 
         ox, oy = opt_match["center"]
@@ -1778,7 +1887,7 @@ class _WinBatchSession:
             self.ax_fresh = False
         return self.record({"type": "scroll", "delta": dy, "dx": dx, "ok": ok, "tier": tier}, step_idx)
 
-    def _handle_drag_or_stroke(self, step: dict[str, Any], step_idx: int, kind: str) -> bool:
+    def _handle_drag_or_stroke(self, step: dict[str, Any], step_idx: int, kind: str, is_optional: bool = False) -> bool:
         points_rel: list[tuple[int, int]] = []
         used_selector_endpoints = False
         raw_points = step.get("points")
@@ -1798,6 +1907,8 @@ class _WinBatchSession:
             start_pt, start_missing, start_sel = _resolve_drag_endpoint(self.server, self.wid, step, "from_", self.inv_sx, self.inv_sy)
             end_pt, end_missing, end_sel = _resolve_drag_endpoint(self.server, self.wid, step, "to_", self.inv_sx, self.inv_sy)
             if start_missing or end_missing or start_pt is None or end_pt is None:
+                if is_optional:
+                    return self.record({"type": kind, "ok": True, "tier": "optional_not_found"}, step_idx)
                 return self.record({"type": kind, "ok": False, "tier": "target_not_found"}, step_idx)
             used_selector_endpoints = start_sel or end_sel
             points_rel = [start_pt, end_pt]
@@ -1903,6 +2014,53 @@ class _WinBatchSession:
             return self.record({"type": "capture", "ok": True, "tier": src_kind}, step_idx)
         except Exception:
             return self.record({"type": "capture", "ok": False, "tier": "capture_failed"}, step_idx)
+
+    def _handle_annotate(
+        self,
+        step: dict[str, Any],
+        step_idx: int,
+        matched: dict[str, Any] | None,
+        rx: int | None,
+        ry: int | None,
+    ) -> bool:
+        raw_label = str(step.get("label") or step.get("text") or step.get("value") or "").strip()
+        effective_label = raw_label or (str(matched.get("label") or "").strip() if matched is not None else "")
+        has_point = rx is not None and ry is not None
+        if not effective_label and not has_point:
+            return self.record({"type": "annotate", "ok": False, "tier": "missing_label"}, step_idx)
+        px = int(rx) if rx is not None else (self.win_w // 2)
+        py = int(ry) if ry is not None else min(110, max(24, self.win_h // 5))
+        duration_ms = max(300, min(10_000, int(step.get("ms") if step.get("ms") is not None else 2500)))
+        target_rect: tuple[int, int, int, int] | None = None
+        if matched is not None and isinstance(matched.get("bounds"), (list, tuple)) and len(matched["bounds"]) == 4:
+            mb = matched["bounds"]
+            target_rect = (
+                self.root_x + int(mb[0]),
+                self.root_y + int(mb[1]),
+                max(8, int(mb[2])),
+                max(8, int(mb[3])),
+            )
+        if self.overlay is not None and hasattr(self.overlay, "show_annotation"):
+            try:
+                self.overlay.show_annotation(
+                    self.root_x + px,
+                    self.root_y + py,
+                    label=effective_label,
+                    target_rect=target_rect,
+                    duration_ms=duration_ms,
+                    window_id=self.wid,
+                    bounds=self.bounds,
+                )
+            except TypeError:
+                pass
+        cx_out = int(round(px / self.inv_sx)) if self.inv_sx > 0 else px
+        cy_out = int(round(py / self.inv_sy)) if self.inv_sy > 0 else py
+        detail = (
+            f'"{effective_label[:36]}" @{cx_out},{cy_out} {duration_ms}ms'
+            if effective_label
+            else f"@{cx_out},{cy_out} {duration_ms}ms"
+        )
+        return self.record({"type": "annotate", "ok": True, "tier": "overlay_annotate", "detail": detail}, step_idx)
 
 
 def _execute_batch_impl(

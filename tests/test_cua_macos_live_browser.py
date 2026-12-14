@@ -123,6 +123,10 @@ FIXTURE_HTML = """<!doctype html>
     <input id="typo-input" aria-label="Corrupting Input" type="text" style="width: 480px;" />
     <span id="typo-submit-status">submits=0</span>
   </form>
+  <div class="row" id="delayed-row">
+    <button id="spawn-delayed-btn" type="button">Spawn Delayed Input</button>
+    <span id="delayed-status">delayed=idle</span>
+  </div>
   <div class="spacer"></div>
   <div class="row">
     <button id="bottom-btn" type="button">Bottom Confirm Button</button>
@@ -208,6 +212,26 @@ FIXTURE_HTML = """<!doctype html>
   // Simulates a 1-character middle typo injected mid-typing so strict readback must catch it
   window.__typoSubmits = 0;
   const typoEl = document.getElementById('typo-input');
+
+  document.getElementById('spawn-delayed-btn').addEventListener('click', () => {
+    if (document.getElementById('delayed-async-input')) return;
+    setTimeout(() => {
+      const row = document.getElementById('delayed-row');
+      const inp = document.createElement('input');
+      inp.id = 'delayed-async-input';
+      inp.type = 'text';
+      inp.setAttribute('aria-label', 'Delayed Async Input');
+      const btn = document.createElement('button');
+      btn.id = 'confirm-delayed-btn';
+      btn.type = 'button';
+      btn.textContent = 'Confirm Delayed';
+      btn.addEventListener('click', () => {
+        document.getElementById('delayed-status').textContent = 'delayed=' + inp.value;
+      });
+      row.appendChild(inp);
+      row.appendChild(btn);
+    }, 260);
+  });
   typoEl.addEventListener('input', () => {
     const v = typoEl.value;
     if (v.length >= 45 && v.includes('peaceful')) {
@@ -464,7 +488,34 @@ class LiveIsolatedChromeMacOSRegressionTests(unittest.TestCase):
             self.assertIn("diff_at=", typo_txt, typo_txt)
             self.assertIn("submits=0", typo_txt, f"Return must be withheld on corrupted readback:\n{typo_txt}")
 
-            # 7. Scroll_to reaches off-viewport bottom button and clicks it
+            # 7. Adaptive wait_for_ms + optional:true + overlay annotate in ONE zero-wait_ms batch
+            req_id += 1
+            act_adaptive = self._rpc(mcp_proc, req_id, "tools/call", {
+                "name": "cua_act",
+                "arguments": {
+                    "window_id": wid,
+                    "agent_id": "live-suite",
+                    "allow_activate": False,
+                    "actions": [
+                        {"type": "click", "query": "Dismiss Ghost Cookie Banner", "optional": True},
+                        {"type": "click", "query": "Spawn Delayed Input", "role": "button"},
+                        {"type": "type", "query": "Delayed Async Input", "value": "Zero Wait Works"},
+                        {"type": "annotate", "query": "Confirm Delayed", "label": "Confirming", "ms": 600},
+                        {"type": "click", "query": "Confirm Delayed", "role": "button"},
+                        {"type": "wait_text", "query": "delayed=Zero Wait Works", "ms": 1500},
+                    ],
+                    "observe_after": True,
+                    "ax_mode": "full",
+                    "image": "never",
+                },
+            })
+            adap_txt = act_adaptive["result"]["content"][0]["text"]
+            self.assertIn("any_failed=false", adap_txt, adap_txt)
+            self.assertIn("tier=optional_not_found", adap_txt, adap_txt)
+            self.assertIn("tier=overlay_annotate", adap_txt, adap_txt)
+            self.assertIn("delayed=Zero Wait Works", adap_txt, adap_txt)
+
+            # 8. Scroll_to reaches off-viewport bottom button and clicks it
             req_id += 1
             act_bottom = self._rpc(mcp_proc, req_id, "tools/call", {
                 "name": "cua_act",

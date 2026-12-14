@@ -137,6 +137,7 @@ class CuaWindowsServer:
         self.focus_guard = FocusStealPreventer(coordinator=self.coord)
         self._digest_lock = threading.Lock()
         self._last_visual_digest: dict[int, bytes] = {}
+        self._last_inline_digest: dict[int, bytes] = {}
         if overlay is not None:
             self.overlay = overlay
         elif cua_mod is None and uia_worker is None:
@@ -289,7 +290,8 @@ class CuaWindowsServer:
                     return {"content": [{"type": "text", "text": f"Invalid or unsafe save_path: {exc}"}], "isError": True}
             need_capture = want_img or bool(clean_save)
             max_edge_cap = 1920 if need_capture else 4096
-            max_edge = max(384, min(max_edge_cap, int(args.get("max_edge") or 1280)))
+            default_obs_max_edge = 1280 if clean_save else 1024
+            max_edge = max(384, min(max_edge_cap, int(args.get("max_edge") or default_obs_max_edge)))
             crop = args.get("crop")
             crop_rect = [int(v) for v in crop] if isinstance(crop, list) and len(crop) == 4 else None
 
@@ -332,6 +334,9 @@ class CuaWindowsServer:
                             obs_flat_frame = is_flat
                     img_info = f"image={iw}x{ih} jpeg_bytes={len(jpeg_bytes)} src={src_kind}" + (f" saved={saved_path}" if saved_path else "")
                     if want_img:
+                        if crop_rect is None:
+                            with self._digest_lock:
+                                self._last_inline_digest[wid] = visual_digest
                         content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
                 except Exception as exc:
                     img_info = f"image=failed({exc})"
@@ -412,7 +417,7 @@ class CuaWindowsServer:
             last_action = actions[-1] if isinstance(actions[-1], dict) else {}
             last_kind = str(last_action.get("type") or "").strip().lower()
             max_edge_cap = 4096 if image_policy == "never" else 1920
-            max_edge = max(384, min(max_edge_cap, int(args.get("max_edge") or 1280)))
+            max_edge = max(384, min(max_edge_cap, int(args.get("max_edge") or 1024)))
             collage_path = args.get("collage_path")
             if isinstance(collage_path, str) and collage_path.strip():
                 try:
@@ -440,6 +445,9 @@ class CuaWindowsServer:
                 "tier1_uia_toggle_verified",
                 "uia_poll",
                 "timer",
+                "overlay_annotate",
+                "optional_not_found",
+                "optional_timeout",
             }
             all_steps_verified = bool(logs) and all(
                 bool(item.get("ok")) and str(item.get("tier") or "") in verified_tiers for item in logs
@@ -450,7 +458,7 @@ class CuaWindowsServer:
                 (not observe_after)
                 or ax_fresh
                 or all_steps_verified
-                or (last_kind in {"wait_ms", "wait_text", "wait_gone", "wait_change"})
+                or (last_kind in {"wait_ms", "wait_text", "wait_gone", "wait_change", "annotate"})
             ):
                 settle_ms = 0
             else:
@@ -497,6 +505,7 @@ class CuaWindowsServer:
                 "missing_query",
                 "missing_option",
                 "missing_path",
+                "missing_label",
                 "file_not_found",
                 "invalid_points",
                 "unknown_key",
@@ -554,11 +563,17 @@ class CuaWindowsServer:
                     jpeg_bytes, iw, ih, src_kind, _, visual_digest, is_flat = cap_tuple
                     coord_space = (iw, ih)
                     with self._digest_lock:
+                        prev_inline = self._last_inline_digest.get(wid)
                         self._last_visual_digest[wid] = visual_digest
                     if zero_content_entries:
                         act_flat_frame = is_flat
-                    img_info = f"image={iw}x{ih} src={src_kind}"
-                    content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
+                    if image_policy == "auto" and not any_failed and prev_inline is not None and visual_digest == prev_inline:
+                        img_info = "image=unchanged"
+                    else:
+                        with self._digest_lock:
+                            self._last_inline_digest[wid] = visual_digest
+                        img_info = f"image={iw}x{ih} src={src_kind}"
+                        content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
                 except Exception as exc:
                     img_info = f"image=failed({exc})"
             elif observe_after and not skip_post_observe and image_policy == "auto" and ax_diff_unchanged and had_mutating_step:
@@ -571,6 +586,8 @@ class CuaWindowsServer:
                     if prev_digest is not None and cur_digest != prev_digest:
                         jpeg_bytes = encode_pil_to_jpeg(pil_img, quality=72)
                         coord_space = pil_img.size
+                        with self._digest_lock:
+                            self._last_inline_digest[wid] = cur_digest
                         img_info = f"image={pil_img.width}x{pil_img.height} src=printwindow"
                         visual_changed_tag = " visual_changed=true"
                         content.append({"type": "image", "data": base64.b64encode(jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"})
@@ -639,6 +656,7 @@ class CuaWindowsServer:
                 self.uia.clear(wid)
                 with self._digest_lock:
                     self._last_visual_digest.pop(wid, None)
+                    self._last_inline_digest.pop(wid, None)
                 if self.overlay is not None:
                     self.overlay.hide_now(window_id=wid)
                 self.coord.release_lease(wid)
@@ -651,6 +669,7 @@ class CuaWindowsServer:
                     self.uia.clear(w)
                     with self._digest_lock:
                         self._last_visual_digest.pop(w, None)
+                        self._last_inline_digest.pop(w, None)
                     if self.overlay is not None:
                         self.overlay.hide_now(window_id=w)
                 list_str = ",".join(str(w) for w in owned)
@@ -660,7 +679,7 @@ class CuaWindowsServer:
                 protected = self.coord.protected_window_ids(excluding_agent_id=None, recent_activity_s=30.0)
                 if protected:
                     with self._digest_lock:
-                        digest_wids = set(self._last_visual_digest.keys())
+                        digest_wids = set(self._last_visual_digest.keys()) | set(self._last_inline_digest.keys())
                     candidates = self.cache.cached_window_ids() | digest_wids
                     closed_list: list[int] = []
                     for w in sorted(candidates):
@@ -670,6 +689,7 @@ class CuaWindowsServer:
                         self.uia.clear(w)
                         with self._digest_lock:
                             self._last_visual_digest.pop(w, None)
+                            self._last_inline_digest.pop(w, None)
                         self.coord.release_lease(w)
                         closed_list.append(w)
                     closed_str = ",".join(str(w) for w in closed_list)
@@ -685,6 +705,7 @@ class CuaWindowsServer:
             self.uia.clear(None)
             with self._digest_lock:
                 self._last_visual_digest.clear()
+                self._last_inline_digest.clear()
             if self.overlay is not None:
                 self.overlay.hide_now()
             self.uia_enablement.reset(None)
@@ -700,6 +721,7 @@ class CuaWindowsServer:
         self.cache.clear(None)
         with self._digest_lock:
             self._last_visual_digest.clear()
+            self._last_inline_digest.clear()
         self.uia_enablement.reset(None)
         self.uia.close()
         if self.overlay is not None:

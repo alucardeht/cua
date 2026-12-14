@@ -2107,6 +2107,144 @@ class Phase1To3HardeningAndParityTests(unittest.TestCase):
         self.assertEqual(portal_entry["uia_id"], "e3")
         self.assertEqual(win_batch._uia_eid(portal_entry), "e3")
 
+    def test_adaptive_wait_optional_annotate_inline_dedup_and_1024_default(self):
+        import win_batch
+        import win_overlay
+
+        # 1. Policy helpers match cross-platform contract
+        self.assertEqual(win_batch.resolve_target_wait_budget_ms(None, False, False), 0)
+        self.assertEqual(win_batch.resolve_target_wait_budget_ms(None, True, False), 1500)
+        self.assertEqual(win_batch.resolve_target_wait_budget_ms(None, True, True), 0)
+        self.assertEqual(win_batch.resolve_target_wait_budget_ms(3200, False, True), 3200)
+        self.assertEqual(win_batch.resolve_target_wait_budget_ms(99_999, False, False), 10_000)
+        self.assertEqual(win_batch.resolve_target_wait_budget_ms(-10, True, False), 0)
+        self.assertEqual(win_batch.format_overlay_action_status("Click", "Save", 0, 1), "Click Save")
+        self.assertEqual(win_batch.format_overlay_action_status("Type", "Email", 1, 4), "Type Email (2/4)")
+
+        # 2. Pure PIL annotation card BGRA renderer produces valid premultiplied BGRA buffer
+        card_bytes, cw, ch = win_overlay.render_annotation_card_bgra("Highlight Target", box_w=90, box_h=34)
+        self.assertGreaterEqual(cw, 90)
+        self.assertGreaterEqual(ch, 60)
+        self.assertEqual(len(card_bytes), cw * ch * 4)
+
+        # 3. Default max_edge: 1024 inline, 1280 with save_path
+        cua_mod = make_fake_cua_mod(img_size=(1280, 720))
+        base_items = [
+            {"id": "e1", "role": "Button", "label": "Spawn Modal", "value": "", "bounds": [40, 40, 120, 32], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False},
+            {"id": "e2", "role": "Button", "label": "Cancel", "value": "", "bounds": [180, 40, 100, 32], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False},
+            {"id": "e3", "role": "Text", "label": "Ready", "value": "", "bounds": [40, 90, 120, 24], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False},
+        ]
+
+        class DelayedModalUIA(FakeUIAWorker):
+            def __init__(self, items):
+                super().__init__(items)
+                self.spawn_clicks = 0
+                self.extract_calls_after_spawn = 0
+
+            def act(self, wid, eid=None, runtime_id=None, kind="click", value=None, action=""):
+                ok, tier = super().act(wid, eid=eid, runtime_id=runtime_id, kind=kind, value=value, action=action)
+                if ok and kind == "click" and eid == "e1":
+                    self.spawn_clicks += 1
+                return (ok, tier)
+
+            def extract_full(self, wid, bounds, freshly_enabled=False):
+                out = list(self.items)
+                if self.spawn_clicks > 0:
+                    self.extract_calls_after_spawn += 1
+                    # Simulate async modal appearing on the 2nd walk (after initial dirty walk)
+                    if self.extract_calls_after_spawn >= 2:
+                        out.append(
+                            {"id": "e4", "role": "Button", "label": "Async Confirm", "value": "", "bounds": [200, 200, 130, 32], "enabled": True, "selected": False, "in_web_content": True, "is_tab": False}
+                        )
+                return (out, [], True, True)
+
+        recorded_ann: list[tuple[int, int, str, int]] = []
+
+        class SpyOverlay:
+            def move_and_pulse(self, abs_x, abs_y, click=False, window_id=None, bounds=None, status_text=None):
+                pass
+
+            def show_annotation(self, abs_x, abs_y, label="", target_rect=None, duration_ms=2500, window_id=None, bounds=None):
+                recorded_ann.append((abs_x, abs_y, label, duration_ms))
+
+            def hide_now(self, window_id=None):
+                pass
+
+            def close(self):
+                pass
+
+        uia = DelayedModalUIA(base_items)
+        srv = win_mcp.CuaWindowsServer(cua_mod=cua_mod, uia_worker=uia, overlay=SpyOverlay())
+
+        obs_inline = srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": True})
+        self.assertIn("coord_space=1024x576", obs_inline["content"][0]["text"])
+        with Image.open(io.BytesIO(base64.b64decode(obs_inline["content"][1]["data"]))) as im_in:
+            self.assertEqual(max(im_in.size), 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            saved_p = Path(td) / "full.png"
+            obs_save = srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": False, "save_path": str(saved_p)})
+            self.assertIn("coord_space=1280x720", obs_save["content"][0]["text"])
+            with Image.open(saved_p) as im_sv:
+                self.assertEqual(im_sv.size, (1280, 720))
+
+        # 4. Optional missing steps + adaptive post-mutation wait_for_ms + annotate all succeed in 1 batch
+        act_res = srv.handle_tool_call(
+            "cua_act",
+            {
+                "window_id": 4242,
+                "actions": [
+                    {"type": "click", "query": "Missing Cookie Banner", "optional": True},
+                    {"type": "scroll_to", "query": "Missing Offscreen Section", "optional": True},
+                    {"type": "wait_text", "query": "Never Appears", "ms": 120, "optional": True},
+                    {"type": "click", "query": "Spawn Modal"},
+                    {"type": "click", "query": "Async Confirm"},
+                    {"type": "annotate", "query": "Async Confirm", "label": "Verified button", "ms": 750},
+                ],
+                "observe_after": True,
+                "image": "never",
+                "settle_ms": 0,
+            },
+        )
+        act_txt = act_res["content"][0]["text"]
+        self.assertIn("any_failed=false", act_txt, act_txt)
+        self.assertIn("tier=optional_not_found", act_txt, act_txt)
+        self.assertIn("tier=optional_timeout", act_txt, act_txt)
+        self.assertIn("tier=overlay_annotate", act_txt, act_txt)
+        self.assertEqual(len(recorded_ann), 1)
+        self.assertEqual(recorded_ann[0][2], "Verified button")
+        self.assertEqual(recorded_ann[0][3], 750)
+
+        # 5. Inline image deduplication on low-AX canvas (image=unchanged when identical, re-sent on change or image=always)
+        canvas_color = [(20, 40, 80, 255)]
+        canvas_cua = make_fake_cua_mod(img_size=(1280, 720))
+        canvas_cua._capture_window_image = lambda wid: Image.new("RGBA", (1280, 720), canvas_color[0])
+        canvas_srv = win_mcp.CuaWindowsServer(cua_mod=canvas_cua, uia_worker=FakeUIAWorker(items=[]))
+
+        obs_c = canvas_srv.handle_tool_call("cua_observe", {"window_id": 4242, "image": True})
+        self.assertEqual(len(obs_c["content"]), 2)
+
+        act_same = canvas_srv.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "annotate", "x": 100, "y": 100, "label": "Still same"}], "image": "auto", "settle_ms": 0},
+        )
+        self.assertEqual(len(act_same["content"]), 1)
+        self.assertIn("image=unchanged", act_same["content"][0]["text"])
+
+        act_always = canvas_srv.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "annotate", "x": 100, "y": 100, "label": "Force img"}], "image": "always", "settle_ms": 0},
+        )
+        self.assertEqual(len(act_always["content"]), 2)
+
+        canvas_color[0] = (200, 90, 30, 255)
+        act_diff = canvas_srv.handle_tool_call(
+            "cua_act",
+            {"window_id": 4242, "actions": [{"type": "annotate", "x": 100, "y": 100, "label": "Changed"}], "image": "auto", "settle_ms": 0},
+        )
+        self.assertEqual(len(act_diff["content"]), 2)
+        self.assertEqual(act_diff["content"][1]["type"], "image")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,7 +56,7 @@
         },
         "max_edge": {
           "type": "integer",
-          "description": "Longest edge cap in px (default 1280; up to 1920 with image or 4096 AX-only)"
+          "description": "Longest edge cap in px (default 1024 inline or 1280 with save_path; up to 1920 with image or 4096 AX-only)"
         },
         "save_path": {
           "type": "string",
@@ -82,7 +82,7 @@
   },
   {
     "name": "cua_act",
-    "description": "Run batched background-first actions in unified coord_space with strict readback verification and post-action AX diff. Call cua_observe first; chain with wait_text, wait_gone, wait_change, or scroll_to.",
+    "description": "Run batched background-first actions in unified coord_space with strict readback verification, adaptive post-mutation target waiting (wait_for_ms), optional steps, overlay annotate callouts, and post-action AX diff. Call cua_observe first; chain with wait_text, wait_gone, wait_change, or scroll_to.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -113,7 +113,8 @@
                   "wait_change",
                   "wait_ms",
                   "capture",
-                  "ax_action"
+                  "ax_action",
+                  "annotate"
                 ]
               },
               "id": {
@@ -266,6 +267,14 @@
                 "type": "integer",
                 "description": "Timeout in ms for wait_* or select actions"
               },
+              "wait_for_ms": {
+                "type": "integer",
+                "description": "Max ms (0-10000) to wait for a missing target selector to appear; defaults to 1500 after a prior mutating step (0 when optional=true)"
+              },
+              "optional": {
+                "type": "boolean",
+                "description": "When true, missing targets or wait_* timeouts succeed as optional_not_found/optional_timeout without aborting the batch"
+              },
               "hold_ms": {
                 "type": "integer"
               },
@@ -310,7 +319,7 @@
             "always",
             "never"
           ],
-          "description": "Default auto"
+          "description": "Default auto (omits unchanged inline frames as image=unchanged)"
         },
         "allow_activate": {
           "type": "boolean",
@@ -326,7 +335,7 @@
         },
         "max_edge": {
           "type": "integer",
-          "description": "Default 1280"
+          "description": "Default 1024 (matches cua_observe inline default)"
         },
         "collage_path": {
           "type": "string",

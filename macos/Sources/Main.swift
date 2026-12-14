@@ -471,6 +471,40 @@ struct CUAMacOSMain {
             let pubInspect = handleToolCall(name: "_cli_inspect", args: ["window_id": 1], allowCLIBridge: false)
             expect((pubInspect["isError"] as? Bool) == true, "cli_inspect_blocked_in_public_mcp")
 
+            // Adaptive target wait budget policy (0ms on first step / optional; 1500ms after mutating step; clamped explicit override)
+            expect(resolveTargetWaitBudgetMs(explicitWaitForMs: nil, hadMutatingStep: false, isOptional: false) == 0, "wait_budget_first_step_zero")
+            expect(resolveTargetWaitBudgetMs(explicitWaitForMs: nil, hadMutatingStep: true, isOptional: false) == 1500, "wait_budget_after_mutation_default")
+            expect(resolveTargetWaitBudgetMs(explicitWaitForMs: nil, hadMutatingStep: true, isOptional: true) == 0, "wait_budget_optional_zero")
+            expect(resolveTargetWaitBudgetMs(explicitWaitForMs: 3200, hadMutatingStep: false, isOptional: true) == 3200, "wait_budget_explicit_override")
+            expect(resolveTargetWaitBudgetMs(explicitWaitForMs: 99_999, hadMutatingStep: false, isOptional: false) == 10_000, "wait_budget_clamped_max")
+            expect(resolveTargetWaitBudgetMs(explicitWaitForMs: -50, hadMutatingStep: true, isOptional: false) == 0, "wait_budget_clamped_min")
+
+            // Overlay action status pill formatting (single step vs batch index vs truncation)
+            expect(formatOverlayActionStatus(verb: "Click", target: "Save", stepIndex: 0, totalSteps: 1) == "Click Save", "overlay_status_single")
+            expect(formatOverlayActionStatus(verb: "Type", target: "Email", stepIndex: 1, totalSteps: 4) == "Type Email (2/4)", "overlay_status_batch")
+            let longOverlay = formatOverlayActionStatus(verb: "Click", target: "Very long button label exceeding limit", stepIndex: 0, totalSteps: 1)
+            expect(longOverlay.hasPrefix("Click ") && longOverlay.hasSuffix("…"), "overlay_status_truncates_long_label")
+
+            // CaptureManager inline image hash recording and per-window clear on closeStream
+            let hashWID = 999_993
+            CaptureManager.shared.recordInlineImageHash(windowID: hashWID, hash: 0x1234_5678_ABCD)
+            expect(CaptureManager.shared.lastInlineImageHash(windowID: hashWID) == 0x1234_5678_ABCD, "inline_image_hash_recorded")
+            CaptureManager.shared.closeStream(windowID: hashWID)
+            expect(CaptureManager.shared.lastInlineImageHash(windowID: hashWID) == nil, "inline_image_hash_cleared_on_close")
+
+            // StreamSlot frameGen increments on updateImage
+            if let cs = CGColorSpace(name: CGColorSpace.sRGB),
+               let sCtx = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+               let sampleCG = sCtx.makeImage() {
+                let testSlot = StreamSlot(windowID: 999_994)
+                let g0 = testSlot.currentFrameGen()
+                testSlot.updateImage(sampleCG)
+                let g1 = testSlot.currentFrameGen()
+                expect(g1 == g0 + 1, "stream_slot_framegen_increments")
+                let waited = testSlot.waitForNewFrame(afterGen: g0, timeoutSec: 0.05)
+                expect(waited.changed && waited.gen == g1, "stream_slot_wait_immediate_when_gen_advanced")
+            }
+
             let payload: [String: Any] = ["ok": failures.isEmpty, "failures": failures]
             if let d = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]),
                let s = String(data: d, encoding: .utf8) {

@@ -152,6 +152,8 @@ final class VirtualCursorHost {
     private var scrollCueLayer: CAShapeLayer?
     private var keyBadgeLayer: CALayer?
     private var keyBadgeTextLayer: CATextLayer?
+    private var statusPillLayer: CALayer?
+    private var statusPillTextLayer: CATextLayer?
     private var cursorContainerLayer: CALayer?
     private var cursorHaloLayer: CAShapeLayer?
     private var cursorBodyLayer: CAShapeLayer?
@@ -188,11 +190,14 @@ final class VirtualCursorHost {
     private var rippleColorA: CGColor = VirtualCursorHost.indigoRingColor
     private var rippleCenter: CGPoint = .zero
     private var targetBoxAge: Double = -1.0
+    private var targetBoxDuration: Double = 0.28
     private var targetBoxRectCG: CGRect = .zero
     private var lastTargetBoxPathRect: CGRect = .zero
     private var scrollCueAge: Double = -1.0
     private var scrollDir: (dx: Int32, dy: Int32) = (0, 0)
     private var keyBadgeAge: Double = -1.0
+    private var statusPillAge: Double = -1.0
+    private var statusPillDuration: Double = 0.85
 
     // Persistent window/tab binding + smooth visibility fade + idle auto-hide
     private var boundWindowID: Int? = nil
@@ -380,6 +385,26 @@ final class VirtualCursorHost {
         kBadge.addSublayer(kText)
         root.addSublayer(kBadge)
 
+        let sPill = CALayer()
+        sPill.backgroundColor = CGColor(red: 15.0 / 255.0, green: 20.0 / 255.0, blue: 34.0 / 255.0, alpha: 0.90)
+        sPill.borderColor = CGColor(red: 118.0 / 255.0, green: 120.0 / 255.0, blue: 255.0 / 255.0, alpha: 0.80)
+        sPill.borderWidth = 1.2
+        sPill.cornerRadius = 8.0
+        sPill.shadowColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        sPill.shadowOpacity = 0.35
+        sPill.shadowRadius = 4.5
+        sPill.shadowOffset = CGSize(width: 0, height: 2)
+        sPill.opacity = 0.0
+
+        let sText = CATextLayer()
+        sText.foregroundColor = VirtualCursorHost.pureWhiteColor
+        sText.alignmentMode = .center
+        sText.truncationMode = .end
+        sText.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        sText.fontSize = 11.5
+        sPill.addSublayer(sText)
+        root.addSublayer(sPill)
+
         let cursorPath = Self.buildFigmaModernCurvePath()
         let container = CALayer()
         container.bounds = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -420,6 +445,8 @@ final class VirtualCursorHost {
         self.scrollCueLayer = scCue
         self.keyBadgeLayer = kBadge
         self.keyBadgeTextLayer = kText
+        self.statusPillLayer = sPill
+        self.statusPillTextLayer = sText
         self.cursorContainerLayer = container
         self.cursorHaloLayer = halo
         self.cursorBodyLayer = body
@@ -439,6 +466,8 @@ final class VirtualCursorHost {
         scrollCueLayer?.contentsScale = scale
         keyBadgeLayer?.contentsScale = scale
         keyBadgeTextLayer?.contentsScale = scale
+        statusPillLayer?.contentsScale = scale
+        statusPillTextLayer?.contentsScale = scale
         cursorHaloLayer?.contentsScale = scale
         cursorBodyLayer?.contentsScale = scale
     }
@@ -488,6 +517,50 @@ final class VirtualCursorHost {
         }
     }
 
+    private func layoutStatusPill(label: String, anchorCG: CGPoint, targetRectCG: CGRect?, winBounds: CGRect, durationSec: Double) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let pill = statusPillLayer, let txt = statusPillTextLayer else { return }
+        let display = trimmed.count > 44 ? String(trimmed.prefix(43)) + "…" : trimmed
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11.5, weight: .semibold)]
+        let measuredW = ceil((display as NSString).size(withAttributes: attrs).width)
+        let pillW = max(56.0, min(280.0, measuredW + 20.0))
+        let pillH: CGFloat = 24.0
+
+        let localWin = toLocal(winBounds)
+        let rawX: CGFloat
+        let rawY: CGFloat
+        if let tr = targetRectCG, !tr.isNull, tr.width >= 4, tr.height >= 4 {
+            let ltr = toLocal(tr)
+            rawX = ltr.midX - pillW * 0.5
+            let aboveY = ltr.minY - pillH - 8.0
+            if aboveY >= localWin.minY + 6.0 {
+                rawY = aboveY
+            } else {
+                rawY = ltr.maxY + 8.0
+            }
+        } else {
+            let la = toLocal(anchorCG)
+            rawX = la.x + 20.0
+            rawY = la.y - pillH - 10.0
+        }
+
+        let minX = localWin.minX + 6.0
+        let maxX = max(minX, localWin.maxX - pillW - 6.0)
+        let minY = localWin.minY + 6.0
+        let maxY = max(minY, localWin.maxY - pillH - 6.0)
+        let clampedX = max(minX, min(maxX, rawX))
+        let clampedY = max(minY, min(maxY, rawY))
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pill.frame = CGRect(x: clampedX, y: clampedY, width: pillW, height: pillH)
+        txt.frame = CGRect(x: 8.0, y: 4.5, width: pillW - 16.0, height: pillH - 6.0)
+        txt.string = display
+        CATransaction.commit()
+        statusPillAge = 0.0
+        statusPillDuration = max(0.35, durationSec)
+    }
+
     func performAction(
         to targetCG: CGPoint,
         windowID: Int,
@@ -495,7 +568,8 @@ final class VirtualCursorHost {
         windowTitle: String,
         targetRectCG: CGRect?,
         effect: CursorActionEffect,
-        glideDuration: Double
+        glideDuration: Double,
+        statusLabel: String? = nil
     ) {
         guard ensurePanel(for: targetCG) else { return }
         lastActionTime = CACurrentMediaTime()
@@ -582,10 +656,62 @@ final class VirtualCursorHost {
             let clipped = tr.intersection(effWinBounds)
             if !clipped.isNull && clipped.width >= 6 && clipped.height >= 6 && clipped.width < effWinBounds.width * 0.85 {
                 targetBoxRectCG = clipped
+                targetBoxDuration = 0.28
                 targetBoxAge = 0.0
             }
         }
+        if let lbl = statusLabel, !lbl.isEmpty {
+            layoutStatusPill(label: lbl, anchorCG: targetCG, targetRectCG: targetRectCG, winBounds: effWinBounds, durationSec: 0.90)
+        }
 
+        desiredOpacity = 1.0
+        panel?.orderFrontRegardless()
+        ensureWatchdog()
+        ensureFrameLoop()
+    }
+
+    func showAnnotation(
+        at pointCG: CGPoint,
+        targetRectCG: CGRect?,
+        label: String,
+        windowID: Int,
+        windowBounds: CGRect,
+        windowTitle: String,
+        durationMs: Int
+    ) {
+        guard ensurePanel(for: pointCG) else { return }
+        lastActionTime = CACurrentMediaTime()
+        boundWindowID = windowID
+        let trimmedTitle = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTitle.isEmpty {
+            boundTabTitle = trimmedTitle
+        }
+        let occ = windowOcclusionState(windowID: windowID, absPoint: pointCG)
+        let effWinBounds = (occ.onScreen && occ.windowBounds.width > 1 && occ.windowBounds.height > 1) ? occ.windowBounds : windowBounds
+        updateVisibleRegionMask(windowBounds: effWinBounds, frontRects: occ.frontRects)
+        guard occ.onScreen && occ.pointVisible else { return }
+
+        let durSec = max(0.35, min(10.0, Double(durationMs) / 1000.0))
+        if !hasPosition || !effWinBounds.contains(curPos) {
+            curPos = pointCG
+            prevTargetPos = pointCG
+            bezierP1 = pointCG
+            trailPoints = [pointCG]
+            trailIntensity = 0.0
+            hasPosition = true
+        }
+        let rawBox = targetRectCG ?? CGRect(x: pointCG.x - 18.0, y: pointCG.y - 18.0, width: 36.0, height: 36.0)
+        let clipped = rawBox.intersection(effWinBounds)
+        if !clipped.isNull && clipped.width >= 6 && clipped.height >= 6 {
+            targetBoxRectCG = clipped
+            lastTargetBoxPathRect = .zero
+            targetBoxDuration = durSec
+            targetBoxAge = 0.0
+        }
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanLabel.isEmpty {
+            layoutStatusPill(label: cleanLabel, anchorCG: pointCG, targetRectCG: clipped.isNull ? nil : clipped, winBounds: effWinBounds, durationSec: durSec)
+        }
         desiredOpacity = 1.0
         panel?.orderFrontRegardless()
         ensureWatchdog()
@@ -728,7 +854,8 @@ final class VirtualCursorHost {
             return
         }
         let now = CACurrentMediaTime()
-        if !batchExecuting && lastActionTime > 0 && (now - lastActionTime) > 8.0 {
+        let annotationActive = (targetBoxAge >= 0 && targetBoxDuration > 0.5) || (statusPillAge >= 0 && statusPillDuration > 1.0)
+        if !batchExecuting && !annotationActive && lastActionTime > 0 && (now - lastActionTime) > 8.0 {
             // Auto-hide cleanly after 8s idle and stop polling WindowServer
             hideNow(windowID: wid)
             return
@@ -856,7 +983,7 @@ final class VirtualCursorHost {
         }
         if targetBoxAge >= 0 {
             targetBoxAge += dt
-            if targetBoxAge >= 0.28 { targetBoxAge = -1.0 }
+            if targetBoxAge >= targetBoxDuration { targetBoxAge = -1.0 }
         }
         if scrollCueAge >= 0 {
             scrollCueAge += dt
@@ -865,6 +992,10 @@ final class VirtualCursorHost {
         if keyBadgeAge >= 0 {
             keyBadgeAge += dt
             if keyBadgeAge >= 0.65 { keyBadgeAge = -1.0 }
+        }
+        if statusPillAge >= 0 {
+            statusPillAge += dt
+            if statusPillAge >= statusPillDuration { statusPillAge = -1.0 }
         }
 
         let fadeSpeed: Float = Float(dt / 0.17)
@@ -877,7 +1008,7 @@ final class VirtualCursorHost {
         // 5. Commit all GPU layers in one zero-implicit-animation transaction
         renderFrameLayers()
 
-        let anyEffectActive = !settledMotion || trailIntensity > 0.01 || clickSquishAge >= 0 || rippleAgeA >= 0 || rippleAgeB > -1.0 || targetBoxAge >= 0 || scrollCueAge >= 0 || keyBadgeAge >= 0 || abs(currentOpacity - desiredOpacity) > 0.005
+        let anyEffectActive = !settledMotion || trailIntensity > 0.01 || clickSquishAge >= 0 || rippleAgeA >= 0 || rippleAgeB > -1.0 || targetBoxAge >= 0 || scrollCueAge >= 0 || keyBadgeAge >= 0 || statusPillAge >= 0 || abs(currentOpacity - desiredOpacity) > 0.005
         if !anyEffectActive {
             if desiredOpacity <= 0.005 {
                 panel?.orderOut(nil)
@@ -969,17 +1100,21 @@ final class VirtualCursorHost {
             }
         }
 
-        // Brief target bounding-box highlight (cache CGPath until target rect changes)
+        // Brief or persistent target bounding-box highlight (cache CGPath until target rect changes)
         if let box = targetBoxLayer {
             if targetBoxAge >= 0 {
-                let bp = CGFloat(targetBoxAge / 0.28)
+                let dur = max(0.05, targetBoxDuration)
+                let bp = CGFloat(targetBoxAge / dur)
                 let lr = toLocal(targetBoxRectCG).insetBy(dx: -3.0, dy: -3.0)
                 if lr != lastTargetBoxPathRect {
                     let rad = min(8.0, min(lr.width, lr.height) * 0.35)
                     box.path = CGPath(roundedRect: lr, cornerWidth: rad, cornerHeight: rad, transform: nil)
                     lastTargetBoxPathRect = lr
                 }
-                box.opacity = Float(max(0.0, (1.0 - bp) * 0.88))
+                let alpha: CGFloat = (dur > 0.5)
+                    ? (bp < 0.80 ? 0.92 : max(0.0, (1.0 - bp) / 0.20) * 0.92)
+                    : max(0.0, (1.0 - bp) * 0.88)
+                box.opacity = Float(alpha)
             } else {
                 box.opacity = 0.0
             }
@@ -1027,6 +1162,17 @@ final class VirtualCursorHost {
             }
         }
 
+        // Action status pill / annotation callout badge
+        if let sPill = statusPillLayer {
+            if statusPillAge >= 0 {
+                let sp = statusPillAge / max(0.1, statusPillDuration)
+                let alpha: Double = sp < 0.78 ? 0.96 : max(0.0, (1.0 - sp) / 0.22) * 0.96
+                sPill.opacity = Float(alpha)
+            } else {
+                sPill.opacity = 0.0
+            }
+        }
+
         CATransaction.commit()
     }
 
@@ -1044,6 +1190,8 @@ final class VirtualCursorHost {
         trailIntensity = 0.0
         desiredOpacity = 0.0
         currentOpacity = 0.0
+        targetBoxAge = -1.0
+        statusPillAge = -1.0
         lastTargetBoxPathRect = .zero
         visibilityTimer?.invalidate()
         visibilityTimer = nil
@@ -1079,7 +1227,8 @@ final class VirtualCursorOverlay: @unchecked Sendable {
         winInfo: WinInfo,
         targetRect: CGRect? = nil,
         effect: CursorActionEffect = .leftClick,
-        fastInBatch: Bool = false
+        fastInBatch: Bool = false,
+        statusLabel: String? = nil
     ) {
         if disabled { return }
         lock.lock()
@@ -1104,7 +1253,8 @@ final class VirtualCursorOverlay: @unchecked Sendable {
                 windowTitle: winTitle,
                 targetRectCG: targetRect,
                 effect: effect,
-                glideDuration: glideSec
+                glideDuration: glideSec,
+                statusLabel: statusLabel
             )
         }
 
@@ -1146,6 +1296,28 @@ final class VirtualCursorOverlay: @unchecked Sendable {
         let winTitle = AXCache.shared.getLastWalkedTitle(windowID: winInfo.windowID) ?? winInfo.title
         DispatchQueue.main.async {
             VirtualCursorHost.shared.showKeyBadge(spec: spec, windowID: winInfo.windowID, windowBounds: winInfo.bounds, windowTitle: winTitle)
+        }
+    }
+
+    func showAnnotation(
+        at cgPt: CGPoint,
+        targetRect: CGRect? = nil,
+        label: String,
+        winInfo: WinInfo,
+        durationMs: Int = 2500
+    ) {
+        if disabled { return }
+        let winTitle = AXCache.shared.getLastWalkedTitle(windowID: winInfo.windowID) ?? winInfo.title
+        DispatchQueue.main.async {
+            VirtualCursorHost.shared.showAnnotation(
+                at: cgPt,
+                targetRectCG: targetRect,
+                label: label,
+                windowID: winInfo.windowID,
+                windowBounds: winInfo.bounds,
+                windowTitle: winTitle,
+                durationMs: durationMs
+            )
         }
     }
 

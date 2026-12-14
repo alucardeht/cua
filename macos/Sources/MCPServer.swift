@@ -340,7 +340,8 @@ func handleToolCall(name: String, args: [String: Any], allowCLIBridge: Bool = fa
         }
         let needCapture = wantImg || (savePath != nil && !(savePath!.isEmpty))
         let maxEdgeCap = needCapture ? 1920 : 4096
-        let maxEdge = max(384, min(maxEdgeCap, (args["max_edge"] as? NSNumber)?.intValue ?? 1280))
+        let defaultObsMaxEdge = (savePath != nil && !(savePath!.isEmpty)) ? 1280 : 1024
+        let maxEdge = max(384, min(maxEdgeCap, (args["max_edge"] as? NSNumber)?.intValue ?? defaultObsMaxEdge))
         let tabsMode = ((args["tabs"] as? String) ?? "compact").lowercased()
         let compactTabs = (tabsMode != "all")
         let filterQuery = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -398,11 +399,14 @@ func handleToolCall(name: String, args: [String: Any], allowCLIBridge: Bool = fa
         var obsFlatFrame = false
         if needCapture {
             if let (jpegData, iw, ih, srcKind, outCG) = captureBox.value {
+                var obsHash: UInt64? = nil
                 if reqCrop == nil {
                     coordSpace = CGSize(width: iw, height: ih)
                     let lostInner = AXCache.shared.lostNestedPageContent(windowID: wid)
                     let checkFlat = wantAX && (entries.isEmpty || lostInner || entries.allSatisfy({ $0.isTab }))
-                    obsFlatFrame = CaptureManager.shared.recordObservedRoiHash(windowID: wid, cg: outCG, checkFlat: checkFlat)
+                    let roiRes = CaptureManager.shared.recordObservedRoiAndCheckFlat(windowID: wid, cg: outCG, checkFlat: checkFlat)
+                    obsFlatFrame = roiRes.isFlat
+                    obsHash = roiRes.hash
                 }
                 imgInfo = "image=\(iw)x\(ih) jpeg_bytes=\(jpegData.count) src=\(srcKind)"
                 if let sp = savePath, !sp.isEmpty {
@@ -415,6 +419,9 @@ func handleToolCall(name: String, args: [String: Any], allowCLIBridge: Bool = fa
                     }
                 }
                 if wantImg {
+                    if reqCrop == nil, let h = obsHash {
+                        CaptureManager.shared.recordInlineImageHash(windowID: wid, hash: h)
+                    }
                     content.append([
                         "type": "image",
                         "data": jpegData.base64EncodedString(),
@@ -487,7 +494,7 @@ func handleToolCall(name: String, args: [String: Any], allowCLIBridge: Bool = fa
         let imagePolicy = (args["image"] as? String ?? "auto").lowercased()
         let axMode = (args["ax_mode"] as? String ?? "auto").lowercased()
         let maxEdgeCap = (imagePolicy == "never") ? 4096 : 1920
-        let maxEdge = max(384, min(maxEdgeCap, (args["max_edge"] as? NSNumber)?.intValue ?? 1280))
+        let maxEdge = max(384, min(maxEdgeCap, (args["max_edge"] as? NSNumber)?.intValue ?? 1024))
         let collagePath = (args["collage_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let cp = collagePath, !cp.isEmpty, validateSafeImageOutputPath(cp) == nil {
             return makeToolTextContent("Invalid or unsafe collage_path: must be a regular .png/.jpg/.jpeg file and not a symlink", isError: true)
@@ -506,13 +513,14 @@ func handleToolCall(name: String, args: [String: Any], allowCLIBridge: Bool = fa
         )
         let verifiedTiers: Set<String> = [
             "tier3_skylight_type_verified", "tier1_ax_set_value", "tier1_ax_set_value_async",
-            "already_selected", "already_in_view", "tier1_ax_scroll_to", "tier1_select_verified", "tier3_select_verified", "ax_poll", "timer"
+            "already_selected", "already_in_view", "tier1_ax_scroll_to", "tier1_select_verified", "tier3_select_verified",
+            "ax_poll", "timer", "overlay_annotate", "optional_not_found", "optional_timeout"
         ]
         let allStepsVerified = !logs.isEmpty && logs.allSatisfy {
             (($0["ok"] as? Bool) == true) && verifiedTiers.contains(($0["tier"] as? String) ?? "")
         }
         let lastKind = ((actions.last?["type"] as? String) ?? "").lowercased()
-        let defaultSettleMs = (!observeAfter || axFresh || allStepsVerified || ["wait_ms", "wait_text", "wait_gone", "wait_change"].contains(lastKind)) ? 0 : 90
+        let defaultSettleMs = (!observeAfter || axFresh || allStepsVerified || ["wait_ms", "wait_text", "wait_gone", "wait_change", "annotate"].contains(lastKind)) ? 0 : 90
         let settleMs: Int
         if let explicitSettle = (args["settle_ms"] as? NSNumber)?.intValue {
             settleMs = max(0, min(5000, explicitSettle))
@@ -573,7 +581,7 @@ func handleToolCall(name: String, args: [String: Any], allowCLIBridge: Bool = fa
         }
         let headerTitle = ((observeAfter && !skipPostObserve) ? AXCache.shared.getLastWalkedTitle(windowID: wid) : nil) ?? (!winAfter.title.isEmpty ? winAfter.title : nil) ?? freshAXWindowTitle(winInfo: winAfter) ?? winAfter.title
         let shortTitle = String(headerTitle.prefix(64))
-        let nonVisualFailTiers: Set<String> = ["target_not_found", "missing_query", "missing_option", "missing_path", "file_not_found", "invalid_points", "unknown_key", "skipped_after_failure", "user_switched_tab", "yielded_user_active", "aborted_user_active", "window_owned_by_other_agent", "pid_lock_timeout", "hid_lock_timeout", "ax_poll"]
+        let nonVisualFailTiers: Set<String> = ["target_not_found", "missing_query", "missing_option", "missing_path", "missing_label", "file_not_found", "invalid_points", "unknown_key", "skipped_after_failure", "user_switched_tab", "yielded_user_active", "aborted_user_active", "window_owned_by_other_agent", "pid_lock_timeout", "hid_lock_timeout", "ax_poll"]
         let anyFailed = logs.contains { ($0["ok"] as? Bool) == false }
         let hasVisualFailure = logs.contains {
             (($0["ok"] as? Bool) == false) && !nonVisualFailTiers.contains(($0["tier"] as? String) ?? "")
@@ -599,13 +607,23 @@ func handleToolCall(name: String, args: [String: Any], allowCLIBridge: Bool = fa
             let capRes = eagerCapture ? eagerCapBox.value : CaptureManager.shared.captureJPEG(windowID: winAfter.windowID, maxEdge: maxEdge, quality: 0.72, preferCachedMaxAgeMs: 25.0, targetCoordSize: coordSpace, expectedSize: winAfter.bounds.size)
             if let (jpegData, iw, ih, srcKind, outCG) = capRes {
                 coordSpace = CGSize(width: iw, height: ih)
-                actFlatFrame = CaptureManager.shared.recordObservedRoiHash(windowID: wid, cg: outCG, checkFlat: zeroContentEntries)
-                imgInfo = "image=\(iw)x\(ih) src=\(srcKind)"
-                content.append([
-                    "type": "image",
-                    "data": jpegData.base64EncodedString(),
-                    "mimeType": "image/jpeg"
-                ])
+                let roiRes = CaptureManager.shared.recordObservedRoiAndCheckFlat(windowID: wid, cg: outCG, checkFlat: zeroContentEntries)
+                actFlatFrame = roiRes.isFlat
+                let prevInlineHash = CaptureManager.shared.lastInlineImageHash(windowID: wid)
+                let dedupSkip = (imagePolicy == "auto") && !anyFailed && roiRes.hash != nil && prevInlineHash != nil && (roiRes.hash == prevInlineHash)
+                if dedupSkip {
+                    imgInfo = "image=unchanged"
+                } else {
+                    imgInfo = "image=\(iw)x\(ih) src=\(srcKind)"
+                    if let h = roiRes.hash {
+                        CaptureManager.shared.recordInlineImageHash(windowID: wid, hash: h)
+                    }
+                    content.append([
+                        "type": "image",
+                        "data": jpegData.base64EncodedString(),
+                        "mimeType": "image/jpeg"
+                    ])
+                }
             }
         } else if observeAfter && !skipPostObserve && imagePolicy == "auto" && axDiffUnchanged && hadMutatingStep {
             // Defense-in-depth: hash prepared coordSpace sRGB image (identical pipeline to cua_observe) to prevent Retina false positives
@@ -617,6 +635,7 @@ func handleToolCall(name: String, args: [String: Any], allowCLIBridge: Bool = fa
                     if let ph = prevHash, curHash != ph {
                         if let (jpegData, iw, ih) = encodeJPEG(prepared, quality: 0.72) {
                             coordSpace = CGSize(width: iw, height: ih)
+                            CaptureManager.shared.recordInlineImageHash(windowID: wid, hash: curHash)
                             imgInfo = "image=\(iw)x\(ih) src=\(srcKind)"
                             visualChangedTag = " visual_changed=true"
                             content.append([

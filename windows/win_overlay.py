@@ -128,6 +128,10 @@ def render_cursor_frame_bgra(ripple_progress: float | None = None, canvas_size: 
     resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
     down = img.resize((out_sz, out_sz), resampling)
     rgba = down.tobytes()
+    return _rgba_to_premul_bgra(rgba)
+
+
+def _rgba_to_premul_bgra(rgba: bytes) -> bytes:
     out = bytearray(len(rgba))
     for i in range(0, len(rgba), 4):
         r, g, b, a = rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]
@@ -139,6 +143,46 @@ def render_cursor_frame_bgra(ripple_progress: float | None = None, canvas_size: 
             out[i + 2] = (r * a) // 255
             out[i + 3] = a
     return bytes(out)
+
+
+def render_annotation_card_bgra(label: str, box_w: int = 36, box_h: int = 36) -> tuple[bytes, int, int]:
+    """Render a click-through indigo callout box + dark status pill as premultiplied BGRA."""
+    clean = str(label or "").strip()
+    display = (clean[:43] + "…") if len(clean) > 44 else clean
+    bw = max(24, min(420, int(box_w)))
+    bh = max(24, min(320, int(box_h)))
+    pill_h = 26 if display else 0
+    pill_gap = 6 if display else 0
+    pill_w = max(64, min(300, len(display) * 7 + 22)) if display else 0
+    pad = 6
+    canvas_w = max(bw, pill_w) + pad * 2
+    canvas_h = bh + pill_h + pill_gap + pad * 2
+
+    img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    if display:
+        px0 = (canvas_w - pill_w) // 2
+        py0 = pad
+        draw.rounded_rectangle(
+            [px0, py0, px0 + pill_w - 1, py0 + pill_h - 1],
+            radius=8,
+            fill=(15, 20, 34, 232),
+            outline=(118, 120, 255, 210),
+            width=2,
+        )
+        draw.text((px0 + 10, py0 + 7), display, fill=(255, 255, 255, 255))
+
+    bx0 = (canvas_w - bw) // 2
+    by0 = pad + pill_h + pill_gap
+    draw.rounded_rectangle(
+        [bx0, by0, bx0 + bw - 1, by0 + bh - 1],
+        radius=6,
+        fill=(91, 92, 246, 30),
+        outline=(91, 92, 246, 235),
+        width=2,
+    )
+    return (_rgba_to_premul_bgra(img.tobytes()), canvas_w, canvas_h)
 
 
 def _configure_win32_overlay_prototypes(user32: Any, gdi32: Any, kernel32: Any, dwmapi: Any = None) -> None:
@@ -358,11 +402,37 @@ class WinVirtualCursorOverlay:
         click: bool = False,
         window_id: int | None = None,
         bounds: list[int] | tuple[int, int, int, int] | None = None,
+        status_text: str | None = None,
     ) -> None:
         if not self._ensure_started():
             return
         norm_bounds = tuple(int(v) for v in bounds[:4]) if bounds and len(bounds) >= 4 else None
-        self._cmd_q.put(("move", int(abs_x), int(abs_y), bool(click), int(window_id) if window_id else None, norm_bounds))
+        self._cmd_q.put(("move", int(abs_x), int(abs_y), bool(click), int(window_id) if window_id else None, norm_bounds, status_text))
+
+    def show_annotation(
+        self,
+        abs_x: int,
+        abs_y: int,
+        label: str = "",
+        target_rect: list[int] | tuple[int, int, int, int] | None = None,
+        duration_ms: int = 2500,
+        window_id: int | None = None,
+        bounds: list[int] | tuple[int, int, int, int] | None = None,
+    ) -> None:
+        if not self._ensure_started():
+            return
+        norm_bounds = tuple(int(v) for v in bounds[:4]) if bounds and len(bounds) >= 4 else None
+        norm_rect = tuple(int(v) for v in target_rect[:4]) if target_rect and len(target_rect) >= 4 else None
+        self._cmd_q.put((
+            "annotate",
+            int(abs_x),
+            int(abs_y),
+            str(label or ""),
+            norm_rect,
+            max(300, min(10_000, int(duration_ms))),
+            int(window_id) if window_id else None,
+            norm_bounds,
+        ))
 
     def hide_now(self, window_id: int | None = None) -> None:
         with self._lock:
@@ -433,15 +503,17 @@ class WinVirtualCursorOverlay:
 
         screen_dc = user32.GetDC(None)
         mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+        cur_canvas_w = CANVAS_SIZE
+        cur_canvas_h = CANVAS_SIZE
         cur_canvas_size = CANVAS_SIZE
         cur_tip_offset = TIP_OFFSET
         bits_ptr = ctypes.c_void_p()
         h_bmp = None
         old_obj = None
 
-        def _alloc_dib(size_px: int) -> None:
-            nonlocal cur_canvas_size, cur_tip_offset, bits_ptr, h_bmp, old_obj
-            if h_bmp is not None and size_px == cur_canvas_size:
+        def _alloc_dib_rect(w_px: int, h_px: int, square_cursor: bool = True) -> None:
+            nonlocal cur_canvas_w, cur_canvas_h, cur_canvas_size, cur_tip_offset, bits_ptr, h_bmp, old_obj
+            if h_bmp is not None and w_px == cur_canvas_w and h_px == cur_canvas_h:
                 return
             if old_obj and mem_dc:
                 gdi32.SelectObject(mem_dc, old_obj)
@@ -449,17 +521,23 @@ class WinVirtualCursorOverlay:
             if h_bmp:
                 gdi32.DeleteObject(h_bmp)
                 h_bmp = None
-            cur_canvas_size = size_px
-            cur_tip_offset = max(8, int(round(TIP_OFFSET * (float(size_px) / float(CANVAS_SIZE)))))
+            cur_canvas_w = w_px
+            cur_canvas_h = h_px
+            if square_cursor:
+                cur_canvas_size = w_px
+                cur_tip_offset = max(8, int(round(TIP_OFFSET * (float(w_px) / float(CANVAS_SIZE)))))
             bmi = _BITMAPINFOHEADER()
             bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-            bmi.biWidth = size_px
-            bmi.biHeight = -size_px
+            bmi.biWidth = w_px
+            bmi.biHeight = -h_px
             bmi.biPlanes = 1
             bmi.biBitCount = 32
             bits_ptr = ctypes.c_void_p()
             h_bmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0)
             old_obj = gdi32.SelectObject(mem_dc, h_bmp) if h_bmp else None
+
+        def _alloc_dib(size_px: int) -> None:
+            _alloc_dib_rect(size_px, size_px, square_cursor=True)
 
         _alloc_dib(CANVAS_SIZE)
         blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
@@ -470,11 +548,26 @@ class WinVirtualCursorOverlay:
         def _paint(x: int, y: int, frame_idx: int) -> None:
             if not bits_ptr.value:
                 return
+            if cur_canvas_w != cur_canvas_size or cur_canvas_h != cur_canvas_size:
+                _alloc_dib(cur_canvas_size)
+            if not bits_ptr.value:
+                return
             frames = self._frames_for_size(cur_canvas_size)
             buf = frames[max(0, min(frame_idx, len(frames) - 1))]
             ctypes.memmove(bits_ptr.value, buf, len(buf))
             dst_pt = _POINT(int(x) - cur_tip_offset, int(y) - cur_tip_offset)
             sz_struct = _SIZE(cur_canvas_size, cur_canvas_size)
+            user32.UpdateLayeredWindow(
+                hwnd, screen_dc, ctypes.byref(dst_pt), ctypes.byref(sz_struct), mem_dc, ctypes.byref(src_pt), 0, ctypes.byref(blend), ULW_ALPHA
+            )
+
+        def _paint_card(left_x: int, top_y: int, bgra_buf: bytes, cw: int, ch: int) -> None:
+            _alloc_dib_rect(cw, ch, square_cursor=False)
+            if not bits_ptr.value:
+                return
+            ctypes.memmove(bits_ptr.value, bgra_buf, len(bgra_buf))
+            dst_pt = _POINT(int(left_x), int(top_y))
+            sz_struct = _SIZE(cw, ch)
             user32.UpdateLayeredWindow(
                 hwnd, screen_dc, ctypes.byref(dst_pt), ctypes.byref(sz_struct), mem_dc, ctypes.byref(src_pt), 0, ctypes.byref(blend), ULW_ALPHA
             )
@@ -520,6 +613,30 @@ class WinVirtualCursorOverlay:
                         scope_wid = cmd[1] if len(cmd) > 1 else None
                         if scope_wid is None or bound_wid == scope_wid:
                             _hide_overlay()
+                    elif kind == "annotate":
+                        tx, ty, lbl, trect, dur_ms, target_wid, target_bounds = (
+                            int(cmd[1]), int(cmd[2]), str(cmd[3]), cmd[4], int(cmd[5]), cmd[6], cmd[7]
+                        )
+                        if not _is_win32_point_visible_on_target(user32, target_wid, tx, ty, int(hwnd), target_bounds, dwmapi=dwmapi):
+                            _hide_overlay()
+                            continue
+                        bw = int(trect[2]) if trect else 36
+                        bh = int(trect[3]) if trect else 36
+                        card_buf, cw, ch = render_annotation_card_bgra(lbl, box_w=bw, box_h=bh)
+                        cx_mid = (int(trect[0]) + bw // 2) if trect else tx
+                        box_top = int(trect[1]) if trect else (ty - bh // 2)
+                        pill_offset = (32 if str(lbl or "").strip() else 0) + 6
+                        left_x = cx_mid - cw // 2
+                        top_y = box_top - pill_offset
+                        bound_wid = target_wid
+                        bound_bounds = target_bounds
+                        last_pt = (tx, ty)
+                        anim_steps.clear()
+                        _paint_card(left_x, top_y, card_buf, cw, ch)
+                        if not visible:
+                            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                            visible = True
+                        hide_at = time.monotonic() + (dur_ms / 1000.0)
                     elif kind == "move":
                         tx, ty, is_click, target_wid, target_bounds = int(cmd[1]), int(cmd[2]), bool(cmd[3]), cmd[4], cmd[5]
                         if not _is_win32_point_visible_on_target(user32, target_wid, tx, ty, int(hwnd), target_bounds, dwmapi=dwmapi):

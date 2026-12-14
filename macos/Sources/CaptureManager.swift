@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
 
 final class StreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let windowID: Int
-    let lock = NSLock()
+    let lock = NSCondition()
     var stream: SCStream?
     var latestCGImage: CGImage?
     var latestPixelBuffer: CVPixelBuffer?
@@ -23,6 +23,7 @@ final class StreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
     var lastAccess: Date = Date()
     var configuredSize: CGSize = .zero
     var expectedWindowSize: CGSize = .zero
+    var frameGen: UInt64 = 0
 
     init(windowID: Int) {
         self.windowID = windowID
@@ -32,6 +33,7 @@ final class StreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         lock.lock()
         if self.stream === stream {
             self.stream = nil
+            lock.broadcast()
         }
         lock.unlock()
     }
@@ -41,6 +43,7 @@ final class StreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         self.stream = stream
         self.configuredSize = configuredSize
         self.expectedWindowSize = expectedWindowSize
+        lock.broadcast()
         lock.unlock()
     }
 
@@ -55,7 +58,28 @@ final class StreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         defer { lock.unlock() }
         let s = stream
         stream = nil
+        lock.broadcast()
         return s
+    }
+
+    func currentFrameGen() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return frameGen
+    }
+
+    func waitForNewFrame(afterGen: UInt64, timeoutSec: Double) -> (changed: Bool, gen: UInt64) {
+        let clampedTimeout = max(0.0, timeoutSec)
+        let deadline = Date().addingTimeInterval(clampedTimeout)
+        lock.lock()
+        defer { lock.unlock() }
+        while frameGen == afterGen && stream != nil {
+            if Date() >= deadline {
+                break
+            }
+            lock.wait(until: deadline)
+        }
+        return (frameGen != afterGen, frameGen)
     }
 
     func snapshotImage(maxAgeMs: Double? = nil, expectedSize: CGSize? = nil) -> CGImage? {
@@ -97,6 +121,8 @@ final class StreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         latestPixelBuffer = nil
         latestTimestamp = Date()
         lastAccess = Date()
+        frameGen &+= 1
+        lock.broadcast()
         lock.unlock()
     }
 
@@ -105,6 +131,8 @@ final class StreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked S
         latestPixelBuffer = pb
         latestCGImage = nil
         latestTimestamp = Date()
+        frameGen &+= 1
+        lock.broadcast()
         lock.unlock()
     }
 
@@ -160,6 +188,7 @@ final class CaptureManager: @unchecked Sendable {
     private var hwTimedOutUntil: Date = .distantPast
     private var sckTimedOutUntil: Date = .distantPast
     private var lastRoiHashByWindow: [Int: UInt64] = [:]
+    private var lastInlineImageHashByWindow: [Int: UInt64] = [:]
 
     func reapIdleStreams(maxIdleSeconds: TimeInterval = 20.0) {
         let now = Date()
@@ -184,9 +213,33 @@ final class CaptureManager: @unchecked Sendable {
 
     func activeWindowIDs() -> Set<Int> {
         lock.lock()
-        let ids = Set(slots.keys).union(lastRoiHashByWindow.keys)
+        let ids = Set(slots.keys).union(lastRoiHashByWindow.keys).union(lastInlineImageHashByWindow.keys)
         lock.unlock()
         return ids
+    }
+
+    func hasActiveStream(windowID: Int) -> Bool {
+        lock.lock()
+        let slot = slots[windowID]
+        lock.unlock()
+        return slot?.currentStream() != nil
+    }
+
+    func currentFrameGen(windowID: Int) -> UInt64 {
+        lock.lock()
+        let slot = slots[windowID]
+        lock.unlock()
+        return slot?.currentFrameGen() ?? 0
+    }
+
+    func waitForNewFrame(windowID: Int, afterGen: UInt64, timeoutSec: Double) -> (changed: Bool, gen: UInt64) {
+        lock.lock()
+        let slot = slots[windowID]
+        lock.unlock()
+        guard let activeSlot = slot, activeSlot.currentStream() != nil else {
+            return (false, afterGen)
+        }
+        return activeSlot.waitForNewFrame(afterGen: afterGen, timeoutSec: timeoutSec)
     }
 
     func closeStream(windowID: Int? = nil) {
@@ -197,10 +250,12 @@ final class CaptureManager: @unchecked Sendable {
                 toStop.append(slot)
             }
             lastRoiHashByWindow.removeValue(forKey: wid)
+            lastInlineImageHashByWindow.removeValue(forKey: wid)
         } else {
             toStop = Array(slots.values)
             slots.removeAll()
             lastRoiHashByWindow.removeAll()
+            lastInlineImageHashByWindow.removeAll()
             hwTimedOutUntil = .distantPast
             sckTimedOutUntil = .distantPast
         }
@@ -512,14 +567,18 @@ final class CaptureManager: @unchecked Sendable {
         return isUniformFlatGray64(gray)
     }
 
-    @discardableResult
-    func recordObservedRoiHash(windowID: Int, cg: CGImage, checkFlat: Bool = false) -> Bool {
-        guard let gray = renderGrayscale64x64(cg) else { return false }
+    func recordObservedRoiAndCheckFlat(windowID: Int, cg: CGImage, checkFlat: Bool = false) -> (isFlat: Bool, hash: UInt64?) {
+        guard let gray = renderGrayscale64x64(cg) else { return (false, nil) }
         let h = hashGray64x64(gray)
         lock.lock()
         lastRoiHashByWindow[windowID] = h
         lock.unlock()
-        return checkFlat ? isUniformFlatGray64(gray) : false
+        return (checkFlat ? isUniformFlatGray64(gray) : false, h)
+    }
+
+    @discardableResult
+    func recordObservedRoiHash(windowID: Int, cg: CGImage, checkFlat: Bool = false) -> Bool {
+        return recordObservedRoiAndCheckFlat(windowID: windowID, cg: cg, checkFlat: checkFlat).isFlat
     }
 
     func recordObservedRoiHash(windowID: Int, hash: UInt64) {
@@ -532,6 +591,18 @@ final class CaptureManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return lastRoiHashByWindow[windowID]
+    }
+
+    func recordInlineImageHash(windowID: Int, hash: UInt64) {
+        lock.lock()
+        lastInlineImageHashByWindow[windowID] = hash
+        lock.unlock()
+    }
+
+    func lastInlineImageHash(windowID: Int) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastInlineImageHashByWindow[windowID]
     }
 
     func quickRoiSignature(windowID: Int, maxEdge: Int = 640, expectedSize: CGSize? = nil) -> UInt64? {
